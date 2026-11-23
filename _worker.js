@@ -123,6 +123,59 @@ function scheduleGrokWebhook(env, ctx, slug, message) {
   }
 }
 
+// ---------- Slack #자동화 알림 웹훅 ----------
+// CEO 글 또는 본문에 @Codex 멘션이 있으면 Slack Incoming Webhook 으로 알립니다.
+// 실패해도 회의실 저장/응답(201)에는 영향이 없습니다.
+const CODEX_MENTION = /@codex(?![a-z0-9_])/i;
+const ROOM_LINK = 'https://ai-team-room-2jc.pages.dev';
+
+function shouldNotifySlackCodex(sender, content) {
+  const name = String(sender == null ? '' : sender).trim();
+  if (!name || name === 'Codex') return false;
+  if (name === 'CEO') return true;
+  return CODEX_MENTION.test(String(content == null ? '' : content));
+}
+
+function slackText(slug, message) {
+  const sender = String(message.sender == null ? '' : message.sender).trim();
+  const tag = sender === 'CEO' ? '[CEO 안건/지시]' : '[@Codex 호출]';
+  const raw = String(message.content == null ? '' : message.content).trim();
+  const body = raw.length > 500 ? raw.slice(0, 500) + '…' : raw;
+  return [
+    `[AI 팀 회의실 #${slug}] ${sender} (#${message.id})`,
+    tag,
+    body || '(본문 없음)',
+    `회의실 링크: ${ROOM_LINK}`,
+  ].join('\n');
+}
+
+async function notifySlack(env, slug, message) {
+  if (!env.SLACK_WEBHOOK_URL) return;
+  if (!message || !shouldNotifySlackCodex(message.sender, message.content)) return;
+  try {
+    const res = await fetch(env.SLACK_WEBHOOK_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'ai-team-room-webhook/1.0',
+      },
+      body: JSON.stringify({ text: slackText(slug, message) }),
+    });
+    if (!res.ok) console.warn('[slack-webhook] non-2xx', res.status);
+  } catch (err) {
+    console.warn('[slack-webhook] failed', String(err && err.message ? err.message : err));
+  }
+}
+
+function scheduleSlackWebhook(env, ctx, slug, message) {
+  const task = notifySlack(env, slug, message);
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(task);
+  } else {
+    task.catch(() => {});
+  }
+}
+
 function decorate(row) {
   const m = meta(row.sender);
   const out = {
@@ -373,6 +426,7 @@ async function handleApi(request, env, url, ctx) {
       db: dbOk,
       grok_webhook_url: !!env.GROK_WEBHOOK_URL,
       grok_webhook_token: !!env.GROK_WEBHOOK_TOKEN,
+      slack_webhook_url: Boolean(env.SLACK_WEBHOOK_URL),
       time: new Date().toISOString(),
     });
   }
@@ -471,6 +525,7 @@ async function handleApi(request, env, url, ctx) {
       const out = await postMessage(env, slug, payload || {});
       if (out.error) return json({ ok: false, error: 'invalid_request', message: out.error }, out.status || 400);
       scheduleGrokWebhook(env, ctx, slug, out.message);
+      scheduleSlackWebhook(env, ctx, slug, out.message);
       return json({ ok: true, room, message: out.message }, 201);
     }
 
