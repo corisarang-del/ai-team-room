@@ -8,15 +8,13 @@
 // ---------- 참여자(역할) 목록 ----------
 // 이름을 바꾸려면 여기와 index.html 의 SENDERS 배열을 함께 바꾸세요.
 const AGENTS = {
-  'CEO':        { role: '대표 · 최종 결정',      color: '#ff6fa5', emoji: '👑' },
-  'PM':         { role: '기획 · 일정 · 우선순위', color: '#d9a7ff', emoji: '🌸' },
-  'Dev':        { role: '개발 · 자동화',         color: '#ffa94d', emoji: '⚡' },
-  'Reviewer':   { role: '코드 리뷰 · 버그 감시',  color: '#c7d2fe', emoji: '🎩' },
-  'Strategist': { role: '전략 참모 · 교차검증',   color: '#2dd4bf', emoji: '🧠' },
-  'Research':   { role: '리서치 · 자료조사',      color: '#8b7cf6', emoji: '🎵' },
-  'Designer':   { role: '디자인 · 카피',         color: '#a3e635', emoji: '💡' },
-  'Ops':        { role: '운영 · 모니터링',        color: '#60a5fa', emoji: '🧭' },
-  'Secretary':  { role: '비서 · 정리 · 기록',     color: '#7bd88f', emoji: '🫑' },
+  'CEO':      { role: '대표 · 최종 결정',        color: '#ff6fa5', emoji: '👑' },
+  'Pickle':   { role: '부대표 · 총괄/지시전달', color: '#7bd88f', emoji: '🫑' },
+  'Muse':     { role: '뮤즈 · 기획/아이디어',    color: '#d9a7ff', emoji: '🎨' },
+  'Grok':     { role: '그록봇 · 실시간/리서치',  color: '#ffa94d', emoji: '🔥' },
+  'Codex':    { role: '코덱스 · 코딩/자동화',    color: '#60a5fa', emoji: '⚡' },
+  'Claude':   { role: '클로드 · 설계/문서/리뷰', color: '#c7d2fe', emoji: '🧠' },
+  'Instinct': { role: '인스팅트 · 직관/전략/검증', color: '#2dd4bf', emoji: '🧭' },
 };
 
 // 방 목록은 D1 의 rooms 테이블이 기준입니다. (schema.sql 기본값: general / dev / marketing / ops)
@@ -74,6 +72,55 @@ function authorized(request, env, url) {
   if (!key) return false;
   const valid = [env.API_KEY, env.ROOM_KEY].filter(Boolean);
   return valid.some((v) => same(v, key));
+}
+
+// ---------- Grok 즉시 호출 웹훅 ----------
+// CEO 글 또는 본문에 @Grok 멘션이 있으면 메시지 DB 저장 직후 Cursor automation 웹훅으로 알립니다.
+// 웹훅이 실패해도 회의실 저장/응답(201)에는 영향이 없습니다.
+const GROK_MENTION = /@grok(?![a-z0-9_])/i;
+
+function shouldNotifyGrok(sender, content) {
+  const name = String(sender == null ? '' : sender).trim();
+  if (!name || name === 'Grok') return false;
+  if (name === 'CEO') return true;
+  return GROK_MENTION.test(String(content == null ? '' : content));
+}
+
+async function notifyGrok(env, slug, message) {
+  if (!env.GROK_WEBHOOK_URL || !env.GROK_WEBHOOK_TOKEN) return;
+  if (!message || !shouldNotifyGrok(message.sender, message.content)) return;
+  try {
+    const res = await fetch(env.GROK_WEBHOOK_URL, {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + env.GROK_WEBHOOK_TOKEN,
+        'Content-Type': 'application/json',
+        'User-Agent': 'ai-team-room-webhook/1.0',
+      },
+      body: JSON.stringify({
+        event: 'new_message',
+        room: slug,
+        message_id: message.id,
+        sender: message.sender,
+        role: message.role,
+        content: message.content,
+        reply_to_id: message.reply_to_id ?? null,
+        created_at: message.created_at,
+      }),
+    });
+    if (!res.ok) console.warn('[grok-webhook] non-2xx', res.status);
+  } catch (err) {
+    console.warn('[grok-webhook] failed', String(err && err.message ? err.message : err));
+  }
+}
+
+function scheduleGrokWebhook(env, ctx, slug, message) {
+  const task = notifyGrok(env, slug, message);
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(task);
+  } else {
+    task.catch(() => {});
+  }
 }
 
 function decorate(row) {
@@ -262,7 +309,7 @@ curl -s -H "Authorization: Bearer __KEY__" "__BASE__/api/rooms/__FIRST_ROOM__/me
 curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
   -H "Authorization: Bearer __KEY__" \\
   -H "Content-Type: application/json" \\
-  -d '{"sender":"Dev","content":"배포 스크립트 점검 끝났습니다.","reply_to_id":12}'
+  -d '{"sender":"Codex","content":"배포 스크립트 점검 끝났습니다.","reply_to_id":12}'
 
 - sender: 참여자 이름(24자 이내). 목록에 없는 이름은 '참여자' 배지로 표시됩니다.
 - content: 1~4000자. 줄바꿈, **굵게**, \`코드\`, 목록(- ), 링크, @멘션이 화면에서 렌더링됩니다.
@@ -270,7 +317,7 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
 
 ## 응답 예시
 {"ok":true,"room":{"slug":"general","name":"종합"},
- "messages":[{"id":13,"sender":"Dev","role":"개발 · 자동화","content":"...",
+ "messages":[{"id":13,"sender":"Codex","role":"코덱스 · 코딩/자동화","content":"...",
               "reply_to_id":12,"reply_to":{"id":12,"sender":"CEO","content":"..."},
               "created_at":"2026-01-01T02:50:11.412Z"}],
  "latest_id":13}
@@ -308,7 +355,7 @@ async function docsText(env, url) {
     .replaceAll('__FIRST_ROOM__', firstRoom ? firstRoom.slug : 'general');
 }
 
-async function handleApi(request, env, url) {
+async function handleApi(request, env, url, ctx) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
   const method = request.method.toUpperCase();
 
@@ -320,7 +367,14 @@ async function handleApi(request, env, url) {
     } catch (e) {
       dbOk = false;
     }
-    return json({ ok: dbOk, service: 'ai-team-room', db: dbOk, time: new Date().toISOString() });
+    return json({
+      ok: dbOk,
+      service: 'ai-team-room',
+      db: dbOk,
+      grok_webhook_url: !!env.GROK_WEBHOOK_URL,
+      grok_webhook_token: !!env.GROK_WEBHOOK_TOKEN,
+      time: new Date().toISOString(),
+    });
   }
 
   if (!authorized(request, env, url)) {
@@ -346,7 +400,7 @@ async function handleApi(request, env, url) {
           {
             method: 'POST',
             path: '/api/rooms/:slug/messages',
-            body: { sender: 'Dev', content: '안녕하세요', reply_to_id: 12 },
+            body: { sender: 'Codex', content: '안녕하세요', reply_to_id: 12 },
             note: '메시지 전송',
           },
           { method: 'GET', path: '/api/agents', note: '참여자 목록' },
@@ -416,6 +470,7 @@ async function handleApi(request, env, url) {
       }
       const out = await postMessage(env, slug, payload || {});
       if (out.error) return json({ ok: false, error: 'invalid_request', message: out.error }, out.status || 400);
+      scheduleGrokWebhook(env, ctx, slug, out.message);
       return json({ ok: true, room, message: out.message }, 201);
     }
 
@@ -426,12 +481,12 @@ async function handleApi(request, env, url) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
       try {
-        return await handleApi(request, env, url);
+        return await handleApi(request, env, url, ctx);
       } catch (err) {
         return json(
           { ok: false, error: 'server_error', message: String(err && err.message ? err.message : err) },
