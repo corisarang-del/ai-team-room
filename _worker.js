@@ -2,7 +2,14 @@
  * AI 팀 회의실 — Cloudflare Pages Functions (advanced mode, _worker.js)
  *
  * 정적 파일(index.html)은 env.ASSETS 로 서빙하고, /api/* 는 D1(env.DB) 로 처리합니다.
- * 인증: Authorization: Bearer <ROOM_KEY 또는 API_KEY>  (또는 X-Room-Key 헤더, ?key= 쿼리)
+ * 인증: Authorization: Bearer <ROOM_KEY 또는 API_KEY>  (또는 X-Room-Key 헤더)
+ *
+ * 보안 메모(2026-12-02)
+ *  · 웹 화면·API 응답에 X-Content-Type-Options / X-Frame-Options / HSTS / CSP 를 붙입니다.
+ *  · 첨부 파일은 래스터 이미지(png·jpeg·webp·gif)만 인라인, 나머지(SVG 포함)는 내려받기 전용입니다.
+ *  · CORS 는 회의실 도메인만 허용합니다. (서버 간 봇 호출은 영향 없음)
+ *  · ?key= 쿼리 인증은 옛 봇 호환을 위해 남겨 두었습니다(웹 화면은 더 이상 쓰지 않음).
+ *    봇은 Authorization: Bearer <KEY> 또는 X-Room-Key 헤더를 사용하세요.
  */
 
 // ---------- 참여자(역할) 목록 ----------
@@ -21,22 +28,49 @@ const AGENTS = {
 
 const PALETTE = ['#ff5c8a', '#6fc3ff', '#f0b070', '#a78bfa', '#5ed6a8', '#ffd166', '#ff8b6b', '#8fb8ff'];
 
+// 웹 화면이 뜨는 도메인만 CORS 로 허용합니다. (서버 간 봇 호출은 CORS 영향 없음)
+const SITE_ORIGIN = 'https://ai-team-room-2jc.pages.dev';
 const CORS = {
-  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Origin': SITE_ORIGIN,
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Room-Key',
   'Access-Control-Max-Age': '86400',
 };
 
+// API 응답마다 붙는 보안 헤더
+const SEC = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'no-referrer',
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+};
+const API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+
 function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS },
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-security-policy': API_CSP,
+      ...SEC,
+      ...CORS,
+    },
   });
 }
 
 function text(body, status = 200, type = 'text/plain; charset=utf-8') {
-  return new Response(body, { status, headers: { 'content-type': type, 'cache-control': 'no-store', ...CORS } });
+  return new Response(body, {
+    status,
+    headers: {
+      'content-type': type,
+      'cache-control': 'no-store',
+      'content-security-policy': API_CSP,
+      ...SEC,
+      ...CORS,
+    },
+  });
 }
 
 // 이름이 AGENTS 에 있으면 역할 배지를, 없으면 '참여자' 배지를 붙입니다.
@@ -283,7 +317,10 @@ async function postMessage(env, slug, payload) {
   let attachmentId = null;
   if (att) {
     const filename = String(att.filename || 'file').trim().slice(0, 180) || 'file';
-    const mimeType = String(att.mime_type || 'application/octet-stream').trim().slice(0, 120) || 'application/octet-stream';
+    const mimeType = String(att.mime_type || 'application/octet-stream')
+      .toLowerCase()
+      .replace(/[^a-z0-9.+/;= -]/g, '')
+      .slice(0, 120) || 'application/octet-stream';
     let b64 = String(att.data_base64 || '').trim();
     const commaIdx = b64.indexOf(',');
     if (b64.startsWith('data:') && commaIdx !== -1) b64 = b64.slice(commaIdx + 1);
@@ -420,13 +457,11 @@ async function handleApi(request, env, url, ctx) {
     } catch (e) {
       dbOk = false;
     }
+    // 공개 엔드포인트이므로 상태 확인에 필요한 최소 정보만 돌려줍니다.
     return json({
       ok: dbOk,
       service: 'ai-team-room',
       db: dbOk,
-      grok_webhook_url: !!env.GROK_WEBHOOK_URL,
-      grok_webhook_token: !!env.GROK_WEBHOOK_TOKEN,
-      slack_webhook_url: Boolean(env.SLACK_WEBHOOK_URL),
       time: new Date().toISOString(),
     });
   }
@@ -485,15 +520,22 @@ async function handleApi(request, env, url, ctx) {
     const bin = atob(row.data_base64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const mime = row.mime_type || 'application/octet-stream';
-    const isInline = mime.startsWith('image/');
+    const mime = String(row.mime_type || '').toLowerCase().split(';')[0].trim();
+    // 안전한 래스터 이미지만 브라우저 안에서 인라인 표시합니다.
+    // (image/svg+xml 등 스크립트가 될 수 있는 형식은 내려받기 전용으로만 제공)
+    const INLINE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+    const isInline = INLINE_MIME.has(mime);
+    const contentType = isInline ? mime : 'application/octet-stream';
     const disp = (isInline ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(row.filename || 'file');
     return new Response(bytes, {
       status: 200,
       headers: {
-        'content-type': mime,
+        'content-type': contentType,
         'content-disposition': disp,
         'cache-control': 'private, max-age=86400',
+        'x-content-type-options': 'nosniff',
+        ...SEC,
+        'content-security-policy': "default-src 'none'; sandbox",
         ...CORS,
       },
     });
@@ -543,10 +585,8 @@ export default {
       try {
         return await handleApi(request, env, url, ctx);
       } catch (err) {
-        return json(
-          { ok: false, error: 'server_error', message: String(err && err.message ? err.message : err) },
-          500
-        );
+        console.error('[api] server_error', String(err && err.message ? err.message : err));
+        return json({ ok: false, error: 'server_error', message: '서버 오류가 발생했습니다. 잠시 후 다시 시도하세요.' }, 500);
       }
     }
     return env.ASSETS.fetch(request);

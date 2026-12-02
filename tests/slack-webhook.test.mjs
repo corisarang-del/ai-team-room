@@ -166,15 +166,17 @@ calls = [];
 await post(makeEnv({ GROK_WEBHOOK_URL: GROK, GROK_WEBHOOK_TOKEN: 'tok' }), { sender: 'Grok', content: '@Grok 이거 조사' });
 check(grokCalls().length === 0 && slackCalls().length === 0, 'Grok 본인 글은 둘 다 미발송', `grok=${grokCalls().length} slack=${slackCalls().length}`);
 
-// ---- 8) health ----
+// ---- 8) health (2026-12-02 보안 패치: 상태만 노출, 시크릿 설정 여부는 숨김) ----
 let hRes = await worker.fetch(new Request('https://ai-team-room-2jc.pages.dev/api/health'), makeEnv());
 let hJson = await hRes.json();
-check(hJson.ok === true && hJson.slack_webhook_url === true, 'health: slack_webhook_url=true');
+check(hJson.ok === true && hJson.db === true, 'health: ok/db=true');
+check(!('slack_webhook_url' in hJson) && !('grok_webhook_url' in hJson) && !('grok_webhook_token' in hJson), 'health: 시크릿 설정 여부 미노출');
+check(hRes.headers.get('x-content-type-options') === 'nosniff', 'health: 보안 헤더 포함');
 console.log('   health:', JSON.stringify(hJson));
 
 hRes = await worker.fetch(new Request('https://ai-team-room-2jc.pages.dev/api/health'), makeEnv({ SLACK_WEBHOOK_URL: '' }));
 hJson = await hRes.json();
-check(hJson.slack_webhook_url === false, 'health: 미설정이면 slack_webhook_url=false');
+check(hJson.ok === true && !('slack_webhook_url' in hJson), 'health: 미설정이어도 같은 응답');
 
 console.log(`\n${pass}/${total} 통과`);
 process.exit(pass === total ? 0 : 1);
