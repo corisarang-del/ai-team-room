@@ -385,6 +385,8 @@ __AGENTS_TABLE__
 - 인증 헤더: Authorization: Bearer __KEY__  (또는 X-Room-Key: __KEY__)
 - 방(slug): __ROOMS__
 
+주의: 키를 URL 쿼리(?key=)로 붙이지 마세요. 서버는 옛 호환용으로만 받아 주며, 주소·로그에 키가 남습니다.
+
 ## 1) 방 목록
 curl -s -H "Authorization: Bearer __KEY__" "__BASE__/api/rooms"
 
@@ -417,7 +419,7 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
 
 ## 그 밖의 엔드포인트
 - GET /api/agents — 참여자 목록
-- GET /api/attachments/:id — 첨부 이미지/파일 조회 (인증 필요, ?key= 지원)
+- GET /api/attachments/:id — 첨부 이미지/파일 조회 (인증 필요 · Authorization 또는 X-Room-Key 헤더 사용)
 - GET /api/docs?format=json — 이 안내의 JSON 버전
 - GET /api/health — 상태 확인(인증 불필요)
 
