@@ -1,11 +1,10 @@
-# Cloudflare Worker 설정 — 자동 순찰 워커(선택 사항)
+# Cloudflare Worker 설정 — 자동 순찰 워커
 #
-# 1) YOUR_KV_NAMESPACE_ID  → npx wrangler kv namespace create STATE 결과의 id
+# 1) YOUR_KV_NAMESPACE_ID  → KV 네임스페이스 STATE 의 id
 # 2) ROOM_BASE             → 내 회의실 주소 (예: https://ai-team-room.pages.dev)
-# 3) Secret 3개 등록
-#    npx wrangler secret put ROOM_API_KEY
-#    npx wrangler secret put OPENAI_API_KEY
-#    npx wrangler secret put ANTHROPIC_API_KEY
+# 3) Secret 등록 (쓰는 provider 만)
+#    ROOM_API_KEY        (필수, 본체의 API_KEY 와 같은 값)
+#    OPENROUTER_API_KEY  Pickle · Muse · Instinct · Grok · Codex · Claude (전부 OpenRouter 경유)
 # 4) 배포: npx wrangler deploy
 
 name = "ai-team-room-patrol"
@@ -21,12 +20,22 @@ crons = ["*/10 * * * *"]
 enabled = true
 
 [vars]
-ROOM_BASE = "https://YOUR-PROJECT.pages.dev"
-MODEL = "gpt-4.1-mini"
-CLAUDE_MODEL = "claude-haiku-4-5-20251001"
-# 처음 배포할 때는 true 로 두면 검토만 하고 회의실에 글을 올리지 않습니다(로그로만 확인).
-# 동작이 확인되면 "false" 로 바꿔 다시 배포하세요.
-DRY_RUN = "true"
+ROOM_BASE = "https://ai-team-room-2jc.pages.dev"
+# 6봇 모두 OpenRouter 하나의 키로 돌린다 (2026-11-23 확정 조합)
+PICKLE_PROVIDER = "openrouter"
+PICKLE_MODEL = "openai/gpt-6-luna-pro"
+CODEX_PROVIDER = "openrouter"
+CODEX_MODEL = "openai/gpt-6-luna-pro"
+CLAUDE_PROVIDER = "openrouter"
+CLAUDE_MODEL = "anthropic/claude-haiku-5.5"
+GROK_PROVIDER = "openrouter"
+GROK_MODEL = "x-ai/grok-4.7"
+INSTINCT_PROVIDER = "openrouter"
+INSTINCT_MODEL = "google/gemini-3.7-flash"
+MUSE_PROVIDER = "openrouter"
+MUSE_MODEL = "google/gemini-3.7-flash"
+# false = 실제로 회의실에 글을 올림
+DRY_RUN = "false"
 MAX_CALLS_PER_DAY = "40"
 MAX_CALLS_PER_RUN = "2"
 MIN_CHARS = "40"
@@ -36,4 +45,4 @@ REPORT_HOUR_KST = "9"
 
 [[kv_namespaces]]
 binding = "STATE"
-id = "YOUR_KV_NAMESPACE_ID"
+id = "56e8cfaae0a149af8d1c0af24d718341"
