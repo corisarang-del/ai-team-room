@@ -160,14 +160,16 @@ function scheduleGrokWebhook(env, ctx, slug, message) {
 // ---------- Slack 알림 웹훅 (채널 분리) ----------
 // 2026-12-04 닷츠(한방dot) 요청: 글 전문은 옮기지 않고
 //   방 이름·글 번호·발신자·호출 신호·회의실 링크만 보냅니다.
-// 2026-12-05 채널 분리 (닷츠 전용 트리거):
+// 2026-12-05 채널 분리 (닷츠·인스팅트 전용 트리거):
 //   · SLACK_WEBHOOK_URL            → #자동화       : CEO 새 글, @Codex 호출
 //   · HANBANGDOT_SLACK_WEBHOOK_URL → #한방dot-호출 : @한방dot 호출
-// 한 글에 두 종류 신호가 섞여 있으면 채널마다 자기 신호만 받습니다.
+//   · INSTINCT_SLACK_WEBHOOK_URL   → #인스팅트-호출 : @Instinct 호출
+// 한 글에 여러 종류 신호가 섞여 있으면 채널마다 자기 신호만 받습니다.
 // (5분마다 새 글 번호를 보내는 쪽은 별도 Worker ai-team-room-slack-notifier 가 담당합니다.)
 // 실패해도 회의실 저장/응답(201)에는 영향이 없습니다.
 const CODEX_MENTION = /@codex(?![a-z0-9_])/i;
 const HANBANGDOT_MENTION = /@한방dot(?![a-z0-9_])/i;
+const INSTINCT_MENTION = /@instinct(?![a-z0-9_])/i;
 const ROOM_LINK = 'https://ai-team-room-2jc.pages.dev';
 
 // #자동화 로 보낼 호출 신호 (없으면 빈 배열 = 미발송)
@@ -190,8 +192,21 @@ function hanbangdotSignals(sender, content) {
   return [];
 }
 
+// #인스팅트-호출 로 보낼 호출 신호 (인스팅트 전용)
+function instinctSignals(sender, content) {
+  const name = String(sender == null ? '' : sender).trim();
+  const body = String(content == null ? '' : content);
+  if (!name) return [];
+  if (name !== 'Instinct' && INSTINCT_MENTION.test(body)) return ['@Instinct 호출'];
+  return [];
+}
+
 function shouldNotifySlack(sender, content) {
-  return slackSignals(sender, content).length > 0 || hanbangdotSignals(sender, content).length > 0;
+  return (
+    slackSignals(sender, content).length > 0 ||
+    hanbangdotSignals(sender, content).length > 0 ||
+    instinctSignals(sender, content).length > 0
+  );
 }
 
 function slackText(slug, message, signals) {
@@ -229,6 +244,10 @@ async function notifySlack(env, slug, message) {
   const dotSignals = hanbangdotSignals(message.sender, message.content);
   if (dotSignals.length) {
     tasks.push(postSlack(env, env.HANBANGDOT_SLACK_WEBHOOK_URL, slackText(slug, message, dotSignals)));
+  }
+  const instinctSignalsList = instinctSignals(message.sender, message.content);
+  if (instinctSignalsList.length) {
+    tasks.push(postSlack(env, env.INSTINCT_SLACK_WEBHOOK_URL, slackText(slug, message, instinctSignalsList)));
   }
   await Promise.all(tasks);
 }
