@@ -1,0 +1,29 @@
+# ai-team-room-slack-notifier — 회의실 새 글 5분 확인 Worker
+#
+# 2026-12-04 닷츠(한방dot) 요청: 회의실 글 전문 없이 새 글 번호·호출 신호만 Slack #자동화 로.
+#
+# 준비 (Secret 은 파일에 적지 않습니다)
+#   npx wrangler secret put ROOM_API_KEY        # 회의실 API_KEY 와 같은 값
+#   npx wrangler secret put SLACK_WEBHOOK_URL   # Slack #자동화 Incoming Webhook URL
+# 배포
+#   npx wrangler deploy
+# 상태 확인
+#   curl -s https://ai-team-room-slack-notifier.<account>.workers.dev/
+
+name = "ai-team-room-slack-notifier"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# 5분마다 회의실 새 글 확인 (UTC 기준, 시간대와 무관)
+[triggers]
+crons = ["*/5 * * * *"]
+
+[observability]
+enabled = true
+
+[vars]
+ROOM_BASE = "https://ai-team-room-2jc.pages.dev"
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "7b20be2f54bc4c88bc891d9811d65787"

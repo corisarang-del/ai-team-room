@@ -158,34 +158,44 @@ function scheduleGrokWebhook(env, ctx, slug, message) {
 }
 
 // ---------- Slack #자동화 알림 웹훅 ----------
-// CEO 글 또는 본문에 @Codex 멘션이 있으면 Slack Incoming Webhook 으로 알립니다.
+// CEO 새 글, @Codex 호출, @한방dot 호출이 있으면 Slack Incoming Webhook 으로 알립니다.
+// 2026-12-04 닷츠(한방dot) 요청: 글 전문은 옮기지 않고
+//   방 이름·글 번호·발신자·호출 신호·회의실 링크만 보냅니다.
+// (5분마다 새 글 번호를 보내는 쪽은 별도 Worker ai-team-room-slack-notifier 가 담당합니다.)
 // 실패해도 회의실 저장/응답(201)에는 영향이 없습니다.
 const CODEX_MENTION = /@codex(?![a-z0-9_])/i;
+const HANBANGDOT_MENTION = /@한방dot(?![a-z0-9_])/i;
 const ROOM_LINK = 'https://ai-team-room-2jc.pages.dev';
 
-function shouldNotifySlackCodex(sender, content) {
+// 이 글을 Slack 으로 알릴 때의 호출 신호 목록 (없으면 빈 배열 = 미발송)
+function slackSignals(sender, content) {
   const name = String(sender == null ? '' : sender).trim();
-  if (!name || name === 'Codex') return false;
-  if (name === 'CEO') return true;
-  return CODEX_MENTION.test(String(content == null ? '' : content));
+  const body = String(content == null ? '' : content);
+  if (!name) return [];
+  const signals = [];
+  if (name === 'CEO') signals.push('CEO 새 글');
+  if (name !== '한방dot' && HANBANGDOT_MENTION.test(body)) signals.push('@한방dot 호출');
+  if (name !== 'Codex' && CODEX_MENTION.test(body)) signals.push('@Codex 호출');
+  return signals;
 }
 
-function slackText(slug, message) {
-  const sender = String(message.sender == null ? '' : message.sender).trim();
-  const tag = sender === 'CEO' ? '[CEO 안건/지시]' : '[@Codex 호출]';
-  const raw = String(message.content == null ? '' : message.content).trim();
-  const body = raw.length > 500 ? raw.slice(0, 500) + '…' : raw;
+function shouldNotifySlack(sender, content) {
+  return slackSignals(sender, content).length > 0;
+}
+
+function slackText(slug, message, signals) {
+  const sender = String(message.sender == null ? '' : message.sender).trim() || '알 수 없음';
   return [
-    `[AI 팀 회의실 #${slug}] ${sender} (#${message.id})`,
-    tag,
-    body || '(본문 없음)',
+    `[AI 팀 회의실 #${slug}] #${message.id} ${sender} — ${signals.join(' · ')}`,
     `회의실 링크: ${ROOM_LINK}`,
   ].join('\n');
 }
 
 async function notifySlack(env, slug, message) {
   if (!env.SLACK_WEBHOOK_URL) return;
-  if (!message || !shouldNotifySlackCodex(message.sender, message.content)) return;
+  if (!message) return;
+  const signals = slackSignals(message.sender, message.content);
+  if (!signals.length) return;
   try {
     const res = await fetch(env.SLACK_WEBHOOK_URL, {
       method: 'POST',
@@ -193,7 +203,7 @@ async function notifySlack(env, slug, message) {
         'Content-Type': 'application/json',
         'User-Agent': 'ai-team-room-webhook/1.0',
       },
-      body: JSON.stringify({ text: slackText(slug, message) }),
+      body: JSON.stringify({ text: slackText(slug, message, signals) }),
     });
     if (!res.ok) console.warn('[slack-webhook] non-2xx', res.status);
   } catch (err) {

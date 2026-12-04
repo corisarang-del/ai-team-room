@@ -1,0 +1,9 @@
+{
+  "name": "ai-team-room-slack-notifier",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node ../tests/slack-notifier.test.mjs",
+    "deploy": "wrangler deploy"
+  }
+}
