@@ -157,30 +157,41 @@ function scheduleGrokWebhook(env, ctx, slug, message) {
   }
 }
 
-// ---------- Slack #자동화 알림 웹훅 ----------
-// CEO 새 글, @Codex 호출, @한방dot 호출이 있으면 Slack Incoming Webhook 으로 알립니다.
+// ---------- Slack 알림 웹훅 (채널 분리) ----------
 // 2026-12-04 닷츠(한방dot) 요청: 글 전문은 옮기지 않고
 //   방 이름·글 번호·발신자·호출 신호·회의실 링크만 보냅니다.
+// 2026-12-05 채널 분리 (닷츠 전용 트리거):
+//   · SLACK_WEBHOOK_URL            → #자동화       : CEO 새 글, @Codex 호출
+//   · HANBANGDOT_SLACK_WEBHOOK_URL → #한방dot-호출 : @한방dot 호출
+// 한 글에 두 종류 신호가 섞여 있으면 채널마다 자기 신호만 받습니다.
 // (5분마다 새 글 번호를 보내는 쪽은 별도 Worker ai-team-room-slack-notifier 가 담당합니다.)
 // 실패해도 회의실 저장/응답(201)에는 영향이 없습니다.
 const CODEX_MENTION = /@codex(?![a-z0-9_])/i;
 const HANBANGDOT_MENTION = /@한방dot(?![a-z0-9_])/i;
 const ROOM_LINK = 'https://ai-team-room-2jc.pages.dev';
 
-// 이 글을 Slack 으로 알릴 때의 호출 신호 목록 (없으면 빈 배열 = 미발송)
+// #자동화 로 보낼 호출 신호 (없으면 빈 배열 = 미발송)
 function slackSignals(sender, content) {
   const name = String(sender == null ? '' : sender).trim();
   const body = String(content == null ? '' : content);
   if (!name) return [];
   const signals = [];
   if (name === 'CEO') signals.push('CEO 새 글');
-  if (name !== '한방dot' && HANBANGDOT_MENTION.test(body)) signals.push('@한방dot 호출');
   if (name !== 'Codex' && CODEX_MENTION.test(body)) signals.push('@Codex 호출');
   return signals;
 }
 
+// #한방dot-호출 로 보낼 호출 신호 (닷츠 전용)
+function hanbangdotSignals(sender, content) {
+  const name = String(sender == null ? '' : sender).trim();
+  const body = String(content == null ? '' : content);
+  if (!name) return [];
+  if (name !== '한방dot' && HANBANGDOT_MENTION.test(body)) return ['@한방dot 호출'];
+  return [];
+}
+
 function shouldNotifySlack(sender, content) {
-  return slackSignals(sender, content).length > 0;
+  return slackSignals(sender, content).length > 0 || hanbangdotSignals(sender, content).length > 0;
 }
 
 function slackText(slug, message, signals) {
@@ -191,24 +202,35 @@ function slackText(slug, message, signals) {
   ].join('\n');
 }
 
-async function notifySlack(env, slug, message) {
-  if (!env.SLACK_WEBHOOK_URL) return;
-  if (!message) return;
-  const signals = slackSignals(message.sender, message.content);
-  if (!signals.length) return;
+async function postSlack(env, webhookUrl, text) {
+  if (!webhookUrl) return;
   try {
-    const res = await fetch(env.SLACK_WEBHOOK_URL, {
+    const res = await fetch(webhookUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'ai-team-room-webhook/1.0',
       },
-      body: JSON.stringify({ text: slackText(slug, message, signals) }),
+      body: JSON.stringify({ text }),
     });
     if (!res.ok) console.warn('[slack-webhook] non-2xx', res.status);
   } catch (err) {
     console.warn('[slack-webhook] failed', String(err && err.message ? err.message : err));
   }
+}
+
+async function notifySlack(env, slug, message) {
+  if (!message) return;
+  const tasks = [];
+  const roomSignals = slackSignals(message.sender, message.content);
+  if (roomSignals.length) {
+    tasks.push(postSlack(env, env.SLACK_WEBHOOK_URL, slackText(slug, message, roomSignals)));
+  }
+  const dotSignals = hanbangdotSignals(message.sender, message.content);
+  if (dotSignals.length) {
+    tasks.push(postSlack(env, env.HANBANGDOT_SLACK_WEBHOOK_URL, slackText(slug, message, dotSignals)));
+  }
+  await Promise.all(tasks);
 }
 
 function scheduleSlackWebhook(env, ctx, slug, message) {

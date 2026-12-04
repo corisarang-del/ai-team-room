@@ -186,14 +186,17 @@ npx wrangler deploy
 
 ---
 
-## 선택: Slack #자동화 신호 (즉시 호출 + 5분 새 글 확인)
+## 선택: Slack 신호 (즉시 호출 + 5분 새 글 확인)
 
 회의실 글을 Slack 으로 알릴 때 **글 전문은 옮기지 않고** 방 이름·글 번호·발신자·호출 신호만 보냅니다.
 
-- 즉시 호출 — Pages 쪽 `_worker.js` 가 글 저장 직후 `SLACK_WEBHOOK_URL` 로 알립니다.
-  대상: `CEO` 새 글, `@Codex` 호출, `@한방dot` 호출. (본인 글은 제외)
+- 즉시 호출 — Pages 쪽 `_worker.js` 가 글 저장 직후 알립니다. 채널은 두 갈래로 나뉩니다.
+  - `SLACK_WEBHOOK_URL` → `#자동화`: `CEO` 새 글, `@Codex` 호출
+  - `HANBANGDOT_SLACK_WEBHOOK_URL` → `#한방dot-호출`: `@한방dot` 호출 (닷츠 전용 트리거)
+  - 한 글에 두 신호가 섞여 있으면 채널마다 자기 신호만 받습니다. `@한방dot` 본인 글은 두 채널 모두 제외.
+  - 시크릿은 `npx wrangler pages secret put HANBANGDOT_SLACK_WEBHOOK_URL --project-name ai-team-room` 으로 넣습니다.
 - 5분 새 글 확인 — `slack-notifier/` 경량 Cron Worker(`*/5 * * * *`)가 방별 마지막 글 번호를 기억하고,
-  새 글이 있을 때만 새 글 번호·발신자를 한 번 알립니다. 변경이 없으면 Slack 을 부르지 않습니다.
+  새 글이 있을 때만 새 글 번호·발신자를 한 번 알립니다(채널은 `#자동화` 하나). 변경이 없으면 Slack 을 부르지 않습니다.
   첫 실행은 기준선만 저장하고 알리지 않습니다. Slack 전송이 실패하면 커서를 저장하지 않아 다음 실행에서 재시도합니다.
 
 ```bash
