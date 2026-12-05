@@ -108,6 +108,245 @@ function authorized(request, env, url) {
   return valid.some((v) => same(v, key));
 }
 
+// ---------- ai-team-kb 읽기 전용 프록시 (2026-12-05) ----------
+// 봇이 별도 GitHub 로그인·토큰 없이 회의실 API 키만으로 지식 저장소를 읽습니다.
+// GitHub 읽기 전용 토큰은 Worker 시크릿 GITHUB_KB_READONLY_TOKEN 에만 있고,
+// 어떤 응답에도 토큰을 넣지 않습니다. 쓰기·삭제 경로는 없습니다.
+const KB_REPO = 'corisarang-del/ai-team-kb';
+const KB_REF = 'main';
+const KB_UA = 'ai-team-room-worker';
+const KB_MD = 'text/markdown; charset=utf-8';
+const KB_TREE_TTL_MS = 60 * 1000;
+let kbTreeCache = { at: 0, body: null };
+
+function kbContentType(path) {
+  const p = String(path || '').toLowerCase();
+  const ext = p.includes('.') ? p.slice(p.lastIndexOf('.')) : '';
+  const map = {
+    '.md': KB_MD,
+    '.markdown': KB_MD,
+    '.mdx': KB_MD,
+    '.txt': 'text/plain; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.yml': 'text/plain; charset=utf-8',
+    '.yaml': 'text/plain; charset=utf-8',
+    '.csv': 'text/csv; charset=utf-8',
+    '.toml': 'text/plain; charset=utf-8',
+    '.html': 'text/plain; charset=utf-8',
+    '.js': 'text/plain; charset=utf-8',
+    '.mjs': 'text/plain; charset=utf-8',
+    '.sql': 'text/plain; charset=utf-8',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+// 경로 순회(..)와 제어문자·역슬래시를 막습니다. (세그먼트 단위 검사)
+function kbSafePath(segments) {
+  for (const seg of segments) {
+    if (!seg) return null;
+    // 세그먼트 안에 디코딩된 '/' 가 섞여 들어오는 경우(%2f)도 조각 단위로 검사합니다.
+    for (const part of seg.split('/')) {
+      if (!part || part === '.' || part === '..') return null;
+      if (part.includes('\\') || /[\u0000-\u001f\u007f]/.test(part)) return null;
+    }
+  }
+  const path = segments.join('/');
+  if (path.length > 300) return null;
+  return path;
+}
+
+function kbGithubFetch(env, apiPath, accept) {  const token = env.GITHUB_KB_READONLY_TOKEN;
+  if (!token) return null;
+  const headers = {
+    Authorization: 'Bearer ' + token,
+    Accept: accept,
+    'User-Agent': KB_UA,
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  return fetch('https://api.github.com/repos/' + KB_REPO + apiPath, {
+    headers,
+    cf: { cacheTtl: 60, cacheEverything: true },
+  });
+}
+
+function kbFileUrl(path) {
+  return '/api/kb/' + path.split('/').map(encodeURIComponent).join('/');
+}
+
+async function kbList(env, url) {
+  const now = Date.now();
+  if (kbTreeCache.body && now - kbTreeCache.at < KB_TREE_TTL_MS) {
+    return json(kbTreeCache.body, 200);
+  }
+  let res;
+  try {
+    res = await kbGithubFetch(env, '/git/trees/' + KB_REF + '?recursive=1', 'application/vnd.github+json');
+  } catch (e) {
+    return json({ ok: false, error: 'kb_unreachable', message: 'GitHub 에 연결하지 못했습니다.' }, 502);
+  }
+  if (!res) {
+    return json(
+      { ok: false, error: 'kb_not_configured', message: 'GITHUB_KB_READONLY_TOKEN 시크릿이 설정되지 않았습니다.' },
+      503
+    );
+  }
+  if (!res.ok) {
+    const code = res.status === 404 ? 404 : 502;
+    return json(
+      { ok: false, error: code === 404 ? 'kb_not_found' : 'kb_upstream_error', message: 'GitHub 응답 오류(' + res.status + ')' },
+      code
+    );
+  }
+  let tree;
+  try {
+    tree = await res.json();
+  } catch (e) {
+    return json({ ok: false, error: 'kb_upstream_error', message: 'GitHub 응답을 해석하지 못했습니다.' }, 502);
+  }
+  const entries = Array.isArray(tree && tree.tree) ? tree.tree : [];
+  const files = entries
+    .filter((e) => e && e.type === 'blob')
+    .map((e) => ({
+      path: e.path,
+      size: e.size || 0,
+      sha: e.sha,
+      url: kbFileUrl(e.path),
+    }));
+  const dirs = entries.filter((e) => e && e.type === 'tree').map((e) => e.path);
+  const body = {
+    ok: true,
+    repo: KB_REPO,
+    ref: KB_REF,
+    count: files.length,
+    files,
+    dirs,
+    usage: {
+      list: url.origin + '/api/kb',
+      file: url.origin + '/api/kb/<path>  (예: /api/kb/AGENTS.md)',
+      note: '읽기 전용입니다. 인증은 회의실 API 키(Authorization: Bearer <API_KEY>)를 그대로 사용하세요.',
+    },
+    fetched_at: new Date().toISOString(),
+  };
+  kbTreeCache = { at: now, body };
+  return json(body, 200);
+}
+
+function kbDirResponse(path, entries) {
+  return json(
+    {
+      ok: true,
+      repo: KB_REPO,
+      ref: KB_REF,
+      type: 'dir',
+      path,
+      entries: entries.map((e) => ({
+        name: e.name,
+        path: e.path,
+        type: e.type === 'dir' ? 'dir' : 'file',
+        size: e.size || 0,
+        sha: e.sha,
+        url: kbFileUrl(e.path),
+      })),
+    },
+    200
+  );
+}
+
+async function kbFile(env, url, path, wantJson) {
+  const encoded = path.split('/').map(encodeURIComponent).join('/');
+  const accept = wantJson ? 'application/vnd.github+json' : 'application/vnd.github.raw+json';
+  let res;
+  try {
+    res = await kbGithubFetch(env, '/contents/' + encoded + '?ref=' + KB_REF, accept);
+    if (!res) {
+      return json(
+        { ok: false, error: 'kb_not_configured', message: 'GITHUB_KB_READONLY_TOKEN 시크릿이 설정되지 않았습니다.' },
+        503
+      );
+    }
+    // raw 응답은 디렉터리 경로에서 404 가 나므로, 그때 JSON 으로 한 번 더 확인합니다.
+    if (!res.ok && !wantJson && res.status === 404) {
+      const probe = await kbGithubFetch(env, '/contents/' + encoded + '?ref=' + KB_REF, 'application/vnd.github+json');
+      if (probe && probe.ok) {
+        const meta = await probe.json();
+        if (Array.isArray(meta)) return kbDirResponse(path, meta);
+      }
+    }
+  } catch (e) {
+    return json({ ok: false, error: 'kb_unreachable', message: 'GitHub 에 연결하지 못했습니다.' }, 502);
+  }
+  if (res.status === 404) {
+    return json({ ok: false, error: 'kb_not_found', message: '해당 경로가 ' + KB_REPO + ' 의 ' + KB_REF + ' 브랜치에 없습니다.' }, 404);
+  }
+  if (!res.ok) {
+    return json({ ok: false, error: 'kb_upstream_error', message: 'GitHub 응답 오류(' + res.status + ')' }, 502);
+  }
+
+  if (wantJson) {
+    let meta;
+    try {
+      meta = await res.json();
+    } catch (e) {
+      return json({ ok: false, error: 'kb_upstream_error', message: 'GitHub 응답을 해석하지 못했습니다.' }, 502);
+    }
+    // 디렉터리 경로면 항목 목록을 돌려줍니다.
+    if (Array.isArray(meta)) return kbDirResponse(path, meta);
+    let content = '';
+    if (meta && meta.type === 'file' && meta.encoding === 'base64' && meta.content) {
+      const bin = atob(String(meta.content).replace(/\s+/g, ''));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      content = new TextDecoder('utf-8').decode(bytes);
+    }
+    return json(
+      {
+        ok: true,
+        repo: KB_REPO,
+        ref: KB_REF,
+        type: 'file',
+        path: meta && meta.path ? meta.path : path,
+        size: meta && meta.size ? meta.size : 0,
+        sha: meta && meta.sha ? meta.sha : null,
+        content_type: kbContentType(path),
+        content,
+      },
+      200
+    );
+  }
+
+  // 기본: 파일 원문을 그대로 반환합니다.
+  const body = await res.text();
+  return text(body, 200, kbContentType(path));
+}
+
+async function handleKb(request, env, url) {
+  const method = request.method.toUpperCase();
+  if (method !== 'GET') {
+    return json({ ok: false, error: 'method_not_allowed', message: 'GET 만 지원합니다. (읽기 전용)' }, 405);
+  }
+  let rest;
+  try {
+    rest = url.pathname.replace(/^\/api\/kb\/?/, '');
+  } catch (e) {
+    rest = '';
+  }
+  if (!rest) return kbList(env, url);
+
+  const rawSegments = rest.split('/').filter(Boolean);
+  let segments;
+  try {
+    segments = rawSegments.map((s) => decodeURIComponent(s));
+  } catch (e) {
+    return json({ ok: false, error: 'invalid_path', message: '경로 인코딩이 올바르지 않습니다.' }, 400);
+  }
+  const path = kbSafePath(segments);
+  if (!path) {
+    return json({ ok: false, error: 'invalid_path', message: '허용되지 않는 경로입니다. (.. 순회 불가)' }, 400);
+  }
+  const wantJson = ['json', '1', 'true'].includes((url.searchParams.get('format') || '').toLowerCase());
+  return kbFile(env, url, path, wantJson);
+}
+
 // ---------- Grok 즉시 호출 웹훅 ----------
 // CEO 글 또는 본문에 @Grok 멘션이 있으면 메시지 DB 저장 직후 Cursor automation 웹훅으로 알립니다.
 // 웹훅이 실패해도 회의실 저장/응답(201)에는 영향이 없습니다.
@@ -470,6 +709,10 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
 
 ## 그 밖의 엔드포인트
 - GET /api/agents — 참여자 목록
+- GET /api/kb — ai-team-kb(corisarang-del/ai-team-kb, main) 파일 목록 (읽기 전용)
+- GET /api/kb/<경로> — ai-team-kb 파일 원문. 예: /api/kb/AGENTS.md, /api/kb/rules/INDEX.md
+  · ?format=json 을 붙이면 { ok, path, content, ... } JSON 으로 받습니다. (디렉터리 경로는 항목 목록)
+  · 별도 GitHub 로그인·토큰이 필요 없습니다. 회의실 API 키만 쓰세요. 쓰기·삭제는 지원하지 않습니다.
 - GET /api/attachments/:id — 첨부 이미지/파일 조회 (인증 필요 · Authorization 또는 X-Room-Key 헤더 사용)
 - GET /api/docs?format=json — 이 안내의 JSON 버전
 - GET /api/health — 상태 확인(인증 불필요)
@@ -546,6 +789,8 @@ async function handleApi(request, env, url, ctx) {
             note: '메시지 전송',
           },
           { method: 'GET', path: '/api/agents', note: '참여자 목록' },
+          { method: 'GET', path: '/api/kb', note: 'ai-team-kb 파일 목록(읽기 전용)' },
+          { method: 'GET', path: '/api/kb/:path', note: 'ai-team-kb 파일 원문(예: /api/kb/AGENTS.md, ?format=json)' },
           { method: 'GET', path: '/api/health', note: '상태 확인(인증 불필요)' },
         ],
         note: 'python-urllib 등 기본 User-Agent 는 Cloudflare 가 403으로 막는 경우가 있습니다. UA 를 지정하세요.',
@@ -559,6 +804,11 @@ async function handleApi(request, env, url, ctx) {
       ok: true,
       agents: Object.entries(AGENTS).map(([name, m]) => ({ name, role: m.role, color: m.color, emoji: m.emoji })),
     });
+  }
+
+  // ai-team-kb 읽기 전용 프록시 — 기존 API 키 인증을 통과한 요청만 도달합니다.
+  if (parts[1] === 'kb') {
+    return handleKb(request, env, url);
   }
 
   if (parts[1] === 'attachments' && parts.length === 3 && method === 'GET') {
