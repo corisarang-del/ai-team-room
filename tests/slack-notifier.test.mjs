@@ -170,5 +170,63 @@ await Promise.all(pending);
 const st = JSON.parse(await env.STATE.get('status:v1'));
 check(st.last_result === 'baseline' && st.last_run_at, 'scheduled: 상태 기록', JSON.stringify(st));
 
+// ---- 9) 조용한 회차(새 글·변경 없음): KV 쓰기 0회 ----
+function countingEnv() {
+  const env = makeEnv();
+  const writes = [];
+  const origPut = env.STATE.put.bind(env.STATE);
+  env.STATE.put = async (k, v) => {
+    writes.push(k);
+    return origPut(k, v);
+  };
+  env._writes = writes;
+  return env;
+}
+
+reset();
+env = countingEnv();
+await env.STATE.put('cursors:v1', JSON.stringify({ general: 274, dev: 0 }));
+await env.STATE.put('status:v1', JSON.stringify({ last_run_at: new Date().toISOString(), last_result: 'none', last_new: 0 }));
+env._writes.length = 0;
+out = await run(env);
+check(out.result === 'none' && out.kvWrites === 0 && env._writes.length === 0, '조용한 회차: KV 쓰기 0회', `writes=${env._writes.join(',')} out=${JSON.stringify(out)}`);
+check(JSON.parse(await env.STATE.get('cursors:v1')).general === 274, '조용한 회차: 커서 그대로');
+
+// ---- 10) 직전 status 기록 후 1시간 경과: status 만 1회 기록(heartbeat) ----
+reset();
+env = countingEnv();
+await env.STATE.put('cursors:v1', JSON.stringify({ general: 274, dev: 0 }));
+await env.STATE.put(
+  'status:v1',
+  JSON.stringify({ last_run_at: new Date(Date.now() - 2 * 3600 * 1000).toISOString(), last_result: 'none', last_new: 0 })
+);
+env._writes.length = 0;
+out = await run(env);
+check(env._writes.join(',') === 'status:v1' && out.kvWrites === 1, '1시간 경과: status 1회만', `writes=${env._writes.join(',')}`);
+
+// ---- 11) 오류 → 정상 복귀: 결과 변화 1회 기록 ----
+reset();
+env = countingEnv();
+await env.STATE.put('cursors:v1', JSON.stringify({ general: 274, dev: 0 }));
+await env.STATE.put(
+  'status:v1',
+  JSON.stringify({ last_run_at: new Date().toISOString(), last_result: 'error', last_new: 0, last_error: 'boom' })
+);
+env._writes.length = 0;
+out = await run(env);
+const rec = JSON.parse(await env.STATE.get('status:v1'));
+check(env._writes.join(',') === 'status:v1' && rec.last_result === 'none' && !rec.last_error, '오류 복귀: status 갱신·last_error 제거', JSON.stringify(rec));
+
+// ---- 12) 새 글 회차: 커서 + status 2회 ----
+reset();
+rooms.general.messages.push({ id: 275, sender: 'Pickle', content: 'x' });
+rooms.general.last_id = 275;
+env = countingEnv();
+await env.STATE.put('cursors:v1', JSON.stringify({ general: 274, dev: 0 }));
+await env.STATE.put('status:v1', JSON.stringify({ last_run_at: new Date().toISOString(), last_result: 'none', last_new: 0 }));
+env._writes.length = 0;
+out = await run(env);
+check(env._writes.sort().join(',') === 'cursors:v1,status:v1' && out.kvWrites === 2, '새 글 회차: 커서+status', `writes=${env._writes.join(',')}`);
+
 console.log(`\n${pass}/${total} 통과`);
 process.exit(pass === total ? 0 : 1);

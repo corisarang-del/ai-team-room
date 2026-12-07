@@ -18,6 +18,7 @@ const UA = 'ai-team-room-slack-notifier/1.0';
 const CURSOR_KEY = 'cursors:v1';
 const STATUS_KEY = 'status:v1';
 const MAX_LIST = 12; // Slack 한 줄에 나열할 글 번호 상한
+const STATUS_MIN_INTERVAL_MS = 60 * 60 * 1000; // status:v1 은 새 글·오류·상태 변화·1시간 경과 때만 기록
 
 async function roomApi(env, path) {
   const res = await fetch(String(env.ROOM_BASE || ROOM_LINK) + path, {
@@ -53,7 +54,17 @@ async function run(env) {
   }
 
   const now = new Date().toISOString();
-  const cursors = (await readJson(env.STATE, CURSOR_KEY)) || {};
+  // 커서 원문을 그대로 들고 있어, 내용이 바뀌지 않았으면 KV put 을 생략한다.
+  const cursorRaw = await env.STATE.get(CURSOR_KEY);
+  const cursors = (() => {
+    try {
+      const parsed = cursorRaw ? JSON.parse(cursorRaw) : null;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  })();
+  const lastStatus = (await readJson(env.STATE, STATUS_KEY)) || {};
   const { rooms } = await roomApi(env, '/api/rooms');
   const lines = [];
   let newCount = 0;
@@ -114,21 +125,49 @@ async function run(env) {
   }
 
   // Slack 전송이 실패하면 커서를 저장하지 않아 다음 5분 실행에서 같은 글을 다시 알린다.
+  let kvWrites = 0;
   if (result !== 'slack_error') {
-    await env.STATE.put(CURSOR_KEY, JSON.stringify(next));
+    const nextRaw = JSON.stringify(next);
+    if (nextRaw !== (cursorRaw || '{}')) {
+      await env.STATE.put(CURSOR_KEY, nextRaw);
+      kvWrites++;
+    }
   }
 
-  await env.STATE.put(
-    STATUS_KEY,
-    JSON.stringify({ last_run_at: now, last_result: result, last_new: newCount })
-  );
-  console.log('[notifier] run_done', result, 'new=' + newCount);
-  return { result, newCount };
+  // 조용한 회차(새 글 없음·변화 없음)에는 status:v1 을 쓰지 않는다.
+  // 기록 시점: 새 글 전송 / 오류 / 기준선 저장 / 결과 변화 / 직전 기록 후 1시간 경과.
+  const lastSavedMs = Date.parse(lastStatus.last_run_at || '') || 0;
+  const statusDue =
+    result === 'new' ||
+    result === 'slack_error' ||
+    result === 'baseline' ||
+    result !== (lastStatus.last_result || null) ||
+    Date.now() - lastSavedMs >= STATUS_MIN_INTERVAL_MS;
+  if (statusDue) {
+    await env.STATE.put(
+      STATUS_KEY,
+      JSON.stringify({ last_run_at: now, last_result: result, last_new: newCount })
+    );
+    kvWrites++;
+  }
+  console.log('[notifier] run_done', result, 'new=' + newCount, 'kv_writes=' + kvWrites);
+  return { result, newCount, kvWrites };
 }
 
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(run(env));
+    ctx.waitUntil(
+      run(env).catch(async (err) => {
+        const msg = String(err && err.message ? err.message : err).slice(0, 200);
+        console.warn('[notifier] run_failed', msg);
+        try {
+          await env.STATE.put(
+            STATUS_KEY,
+            JSON.stringify({ last_run_at: new Date().toISOString(), last_result: 'error', last_new: 0, last_error: msg })
+          );
+        } catch {}
+      })
+    );
   },
 
   // 상태 확인용 (시크릿·글 내용 없음)
@@ -143,6 +182,7 @@ export default {
         last_run_at: status.last_run_at || null,
         last_result: status.last_result || null,
         last_new: status.last_new ?? null,
+        last_error: status.last_error || null,
       }),
       { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } }
     );
