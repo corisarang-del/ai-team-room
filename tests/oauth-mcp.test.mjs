@@ -292,7 +292,7 @@ res = await call('/oauth/authorize?' + authQuery.toString());
 let html = await res.text();
 check(res.status === 200, 'authorize GET 200', `status=${res.status}`);
 check(res.headers.get('content-type').includes('text/html'), 'authorize HTML');
-check(html.includes('name="room_key"') && html.includes('type="password"'), '키 입력 폼');
+check(html.includes('name="room_key"') && html.includes('type="text"'), '키 입력 폼');
 check(html.includes('name="code_challenge"') && html.includes('value="' + PKCE_CHALLENGE + '"'), 'PKCE 값 hidden 전달');
 check(html.includes('value="st-123"'), 'state hidden 전달');
 check(!/<script/i.test(html), '스크립트 없는 form POST');
