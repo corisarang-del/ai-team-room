@@ -1341,8 +1341,8 @@ function authorizePageHtml(req, extra = {}) {
       ${hidden}
       ${errorBox}
       <label for="room_key">회의실 키 (ROOM_KEY 또는 API_KEY)</label>
-      <input id="room_key" name="room_key" type="password" required autofocus
-             autocomplete="current-password" spellcheck="false" placeholder="회의실 키를 입력하세요">
+      <input id="room_key" name="room_key" type="text" required autofocus
+             autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="회의실 키를 입력하세요">
       <button type="submit">승인하고 연결</button>
     </form>
     <p class="foot">이 화면은 <code>ai-team-room-2jc.pages.dev</code> 에서 직접 제공합니다.
