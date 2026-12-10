@@ -717,6 +717,12 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
 - GET /api/docs?format=json — 이 안내의 JSON 버전
 - GET /api/health — 상태 확인(인증 불필요)
 
+## MCP (Claude 커스텀 커넥터)
+- 엔드포인트: POST /mcp — Streamable HTTP · JSON-RPC 2.0 · 인증 Authorization: Bearer <OAuth 토큰 또는 API_KEY>
+- 도구: list_rooms · read_messages · post_message · list_kb · read_kb
+- OAuth: /.well-known/oauth-protected-resource, /.well-known/oauth-authorization-server,
+  /oauth/register (동적 등록), /oauth/authorize (승인 화면), /oauth/token (PKCE S256)
+
 (참고: POST /api/rooms/:slug/messages 본문에 attachment: { filename, mime_type, data_base64 } 를 넣으면 약 700KB 이하 파일을 함께 첨부할 수 있습니다.)
 
 ## 주의
@@ -880,11 +886,1079 @@ async function handleApi(request, env, url, ctx) {
   return json({ ok: false, error: 'not_found', message: '알 수 없는 API 경로입니다. /api/docs 를 확인하세요.' }, 404);
 }
 
+// ---------- OAuth 2.0 + Streamable HTTP MCP (Claude 커스텀 커넥터) ----------
+// 2026-12-11 추가: Claude 커스텀 커넥터(클로드 듀엣봇)가 회의실 MCP 서버(/mcp)에
+//   접속할 수 있도록 OAuth 2.0 인증 서버 + MCP JSON-RPC 엔드포인트를 붙였습니다.
+//   · 상태 저장 없음(stateless): authorization code · access/refresh token ·
+//     동적 등록 client_id 는 모두 HMAC-SHA256 서명 토큰입니다. (KV 바인딩 불필요)
+//   · 서명 키: env.OAUTH_SIGNING_KEY → env.API_KEY → env.ROOM_KEY 순서로 사용.
+//   · 인증 화면은 자바스크립트 없는 순수 HTML form POST 입니다. (CSP script-src 'none')
+//   · 기존 /api/* 동작과 키 인증은 그대로입니다. (/mcp 는 OAuth 토큰 또는 API_KEY 허용)
+
+const MCP_SERVER_NAME = 'ai-team-room-mcp';
+const MCP_SERVER_VERSION = '1.0.0';
+const MCP_SCOPES = ['mcp:tools'];
+const MCP_PROTOCOLS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
+const MCP_DEFAULT_PROTOCOL = '2025-03-26';
+const MCP_DEFAULT_SENDER = '클로드 듀엣봇';
+
+const OAUTH_CODE_TTL = 300; // 5분
+const OAUTH_ACCESS_TTL = 30 * 24 * 60 * 60; // 30일
+const OAUTH_REFRESH_TTL = 365 * 24 * 60 * 60; // 1년
+const OAUTH_CLIENT_TTL = 180 * 24 * 60 * 60; // 180일
+
+// MCP·OAuth 는 브라우저(Claude Web)와 서버 양쪽에서 호출되므로 오리진을 열어 둡니다.
+// 비밀번호·쿠키를 쓰지 않고(공개 클라이언트) 토큰은 Authorization 헤더로만 다닙니다.
+const OAUTH_CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers':
+    'Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, Accept',
+  'Access-Control-Expose-Headers': 'WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version',
+  'Access-Control-Max-Age': '86400',
+};
+
+const MCP_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+// ---------- 서명 토큰 유틸 (base64url + HMAC-SHA256) ----------
+function b64u(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64uDecode(s) {
+  const t = String(s == null ? '' : s).replace(/-/g, '+').replace(/_/g, '/');
+  const pad = t.length % 4 === 0 ? '' : '='.repeat(4 - (t.length % 4));
+  const bin = atob(t + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function b64uJson(obj) {
+  return b64u(new TextEncoder().encode(JSON.stringify(obj)));
+}
+
+function b64uJsonParse(s) {
+  return JSON.parse(new TextDecoder().decode(b64uDecode(s)));
+}
+
+function oauthSecret(env) {
+  return env.OAUTH_SIGNING_KEY || env.API_KEY || env.ROOM_KEY || null;
+}
+
+async function hmacSign(env, data) {
+  const secret = oauthSecret(env);
+  if (!secret) return null;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data));
+  return b64u(new Uint8Array(sig));
+}
+
+async function hmacVerify(env, data, sigB64u) {
+  const secret = oauthSecret(env);
+  if (!secret) return false;
+  let sig;
+  try {
+    sig = b64uDecode(sigB64u);
+  } catch (e) {
+    return false;
+  }
+  if (!sig.length) return false;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['verify']
+  );
+  try {
+    return await crypto.subtle.verify('HMAC', key, sig, new TextEncoder().encode(data));
+  } catch (e) {
+    return false;
+  }
+}
+
+async function signToken(env, payload) {
+  const data = b64uJson(payload);
+  const sig = await hmacSign(env, data);
+  if (!sig) return null;
+  return data + '.' + sig;
+}
+
+// 서명·타입·만료를 모두 통과해야 payload 를 돌려줍니다.
+async function verifyToken(env, token, expectedType) {
+  const t = String(token == null ? '' : token).trim();
+  const dot = t.indexOf('.');
+  if (dot <= 0 || dot === t.length - 1) return null;
+  const data = t.slice(0, dot);
+  const sig = t.slice(dot + 1);
+  if (!(await hmacVerify(env, data, sig))) return null;
+  let payload;
+  try {
+    payload = b64uJsonParse(data);
+  } catch (e) {
+    return null;
+  }
+  if (!payload || typeof payload !== 'object') return null;
+  if (expectedType && payload.t !== expectedType) return null;
+  if (typeof payload.exp !== 'number' || payload.exp * 1000 < Date.now()) return null;
+  return payload;
+}
+
+function nowSec() {
+  return Math.floor(Date.now() / 1000);
+}
+
+// 입력 키를 SHA-256 으로 접어 비교합니다. (길이 차이로 키 정보가 새지 않음)
+async function keyMatches(env, input) {
+  const raw = String(input == null ? '' : input).trim();
+  if (!raw) return false;
+  const valid = [env.ROOM_KEY, env.API_KEY].filter(Boolean);
+  if (!valid.length) return false;
+  const digest = async (s) =>
+    new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('ai-team-room:key:' + s)));
+  const hi = await digest(raw);
+  let ok = false;
+  for (const v of valid) {
+    const hv = await digest(v);
+    let diff = 0;
+    for (let i = 0; i < hv.length; i++) diff |= hv[i] ^ hi[i];
+    if (diff === 0) ok = true;
+  }
+  return ok;
+}
+
+// ---------- 응답 헬퍼 ----------
+function oauthJson(obj, status = 200) {
+  return new Response(JSON.stringify(obj, null, 2), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...SEC,
+      'content-security-policy': MCP_CSP,
+      ...OAUTH_CORS,
+    },
+  });
+}
+
+function mcpJson(obj, status = 200, extra = {}) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...SEC,
+      'content-security-policy': MCP_CSP,
+      ...OAUTH_CORS,
+      ...extra,
+    },
+  });
+}
+
+function noContent(status = 204, extra = {}) {
+  return new Response(null, {
+    status,
+    headers: { 'cache-control': 'no-store', ...SEC, ...OAUTH_CORS, ...extra },
+  });
+}
+
+function htmlEscape(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
+    c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : c === '"' ? '&quot;' : '&#39;'
+  );
+}
+
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-security-policy':
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      'referrer-policy': 'no-referrer',
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+      'x-robots-tag': 'noindex, nofollow',
+      'strict-transport-security': 'max-age=31536000; includeSubDomains',
+      'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+    },
+  });
+}
+
+function redirectResponse(location) {
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location,
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+      ...SEC,
+    },
+  });
+}
+
+// ---------- 리디렉션 URI 검증 (동적 등록) ----------
+// https 는 모두 허용하고, http 는 로컬 루프백(Claude Code 등)만 허용합니다.
+function normalizeRedirect(uri) {
+  const s = String(uri == null ? '' : uri).trim();
+  if (!s || s.length > 512) return null;
+  let u;
+  try {
+    u = new URL(s);
+  } catch (e) {
+    return null;
+  }
+  if (u.hash) return null;
+  if (u.username || u.password) return null;
+  if (u.protocol === 'https:') return u.toString();
+  if (u.protocol === 'http:') {
+    const h = u.hostname;
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return u.toString();
+    return null;
+  }
+  return null;
+}
+
+// ---------- client_id = 서명된 등록 정보 (상태 저장 없음) ----------
+async function makeClientId(env, redirectUris, clientName, scope) {
+  return signToken(env, {
+    t: 'client',
+    r: redirectUris,
+    n: clientName || '',
+    s: scope || '',
+    iat: nowSec(),
+    exp: nowSec() + OAUTH_CLIENT_TTL,
+  });
+}
+
+async function readClient(env, clientId) {
+  const raw = String(clientId == null ? '' : clientId).trim();
+  if (!raw) return null;
+  const p = await verifyToken(env, raw, 'client');
+  if (!p) return null;
+  return {
+    client_id: raw,
+    redirect_uris: Array.isArray(p.r) ? p.r.filter((x) => typeof x === 'string') : [],
+    client_name: typeof p.n === 'string' ? p.n : '',
+    scope: typeof p.s === 'string' ? p.s : '',
+  };
+}
+
+// ---------- /.well-known/* : OAuth 서버 메타데이터 ----------
+function authorizationServerMetadata(origin) {
+  return {
+    issuer: origin,
+    authorization_endpoint: origin + '/oauth/authorize',
+    token_endpoint: origin + '/oauth/token',
+    registration_endpoint: origin + '/oauth/register',
+    scopes_supported: MCP_SCOPES,
+    response_types_supported: ['code'],
+    response_modes_supported: ['query'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    code_challenge_methods_supported: ['S256', 'plain'],
+    token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+    service_documentation: origin + '/api/docs',
+  };
+}
+
+function protectedResourceMetadata(origin) {
+  return {
+    resource: origin + '/mcp',
+    authorization_servers: [origin],
+    bearer_methods_supported: ['header'],
+    scopes_supported: MCP_SCOPES,
+    resource_name: 'AI 팀 회의실 MCP',
+    resource_documentation: origin + '/api/docs',
+  };
+}
+
+function handleWellKnown(request, env, url) {
+  const method = request.method.toUpperCase();
+  if (method === 'OPTIONS') return noContent(204);
+  if (method !== 'GET' && method !== 'HEAD') {
+    return oauthJson({ error: 'invalid_request', error_description: 'GET 만 지원합니다.' }, 405);
+  }
+  const p = url.pathname;
+  const origin = url.origin;
+  if (p === '/.well-known/oauth-protected-resource' || p.startsWith('/.well-known/oauth-protected-resource/')) {
+    return oauthJson(protectedResourceMetadata(origin));
+  }
+  if (p === '/.well-known/oauth-authorization-server' || p.startsWith('/.well-known/oauth-authorization-server/')) {
+    return oauthJson(authorizationServerMetadata(origin));
+  }
+  if (p.startsWith('/.well-known/openid-configuration')) {
+    return oauthJson(authorizationServerMetadata(origin));
+  }
+  return oauthJson({ error: 'not_found' }, 404);
+}
+
+// ---------- POST /oauth/register (RFC 7591 동적 클라이언트 등록) ----------
+async function handleRegister(request, env, url) {
+  if (request.method === 'OPTIONS') return noContent(204);
+  if (request.method.toUpperCase() !== 'POST') {
+    return oauthJson({ error: 'invalid_request', error_description: 'POST 만 지원합니다.' }, 405);
+  }
+  let body;
+  try {
+    body = await readRequestBody(request);
+  } catch (e) {
+    return oauthJson({ error: 'invalid_client_metadata', error_description: '본문을 해석하지 못했습니다.' }, 400);
+  }
+  const rawUris = body && body.redirect_uris;
+  const list = Array.isArray(rawUris) ? rawUris : typeof rawUris === 'string' ? [rawUris] : [];
+  if (!list.length) {
+    return oauthJson(
+      { error: 'invalid_redirect_uri', error_description: 'redirect_uris 가 필요합니다.' },
+      400
+    );
+  }
+  if (list.length > 10) {
+    return oauthJson({ error: 'invalid_redirect_uri', error_description: 'redirect_uris 는 10개까지입니다.' }, 400);
+  }
+  const redirectUris = [];
+  for (const u of list) {
+    const n = normalizeRedirect(u);
+    if (!n) {
+      return oauthJson(
+        {
+          error: 'invalid_redirect_uri',
+          error_description: 'https(또는 http://localhost) 리디렉션 주소만 등록할 수 있습니다.',
+        },
+        400
+      );
+    }
+    if (!redirectUris.includes(n)) redirectUris.push(n);
+  }
+
+  const clientName = String((body && (body.client_name || body.software_id)) || '').trim().slice(0, 120);
+  const scope = String((body && body.scope) || 'mcp:tools').trim().slice(0, 120) || 'mcp:tools';
+  const clientId = await makeClientId(env, redirectUris, clientName, scope);
+  if (!clientId) {
+    return oauthJson(
+      { error: 'temporarily_unavailable', error_description: '서버 서명 키가 설정되지 않았습니다.' },
+      503
+    );
+  }
+  return oauthJson(
+    {
+      client_id: clientId,
+      client_id_issued_at: nowSec(),
+      client_name: clientName || 'claude-connector',
+      redirect_uris: redirectUris,
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+      scope,
+    },
+    201
+  );
+}
+
+// ---------- 본문 파서 (form-urlencoded · JSON 둘 다) ----------
+async function readRequestBody(request) {
+  const ct = String(request.headers.get('content-type') || '').toLowerCase();
+  const raw = await request.text();
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return {};
+  if (ct.includes('application/json') || trimmed.startsWith('{')) {
+    return JSON.parse(trimmed);
+  }
+  const out = {};
+  const params = new URLSearchParams(trimmed);
+  for (const [k, v] of params.entries()) out[k] = v;
+  return out;
+}
+
+// ---------- OAuth 승인 화면 ----------
+function authorizePageHtml(req, extra = {}) {
+  const hidden = [
+    ['client_id', req.clientId],
+    ['redirect_uri', req.redirectUri],
+    ['response_type', 'code'],
+    ['state', req.state || ''],
+    ['code_challenge', req.codeChallenge || ''],
+    ['code_challenge_method', req.codeChallengeMethod || ''],
+    ['scope', req.scope || 'mcp:tools'],
+  ]
+    .map(([k, v]) => `<input type="hidden" name="${k}" value="${htmlEscape(v)}">`)
+    .join('\n      ');
+
+  const errorBox = extra.error
+    ? `<p class="err" role="alert">${htmlEscape(extra.error)}</p>`
+    : '';
+  const clientLabel = req.client && req.client.client_name ? req.client.client_name : 'Claude 커넥터';
+
+  return `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>AI 팀 회의실 · MCP 연결 승인</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    padding: 24px; background: #0f1117; color: #e8ecf5;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
+  .card { width: 100%; max-width: 400px; background: #171a23; border: 1px solid #262b38;
+    border-radius: 16px; padding: 28px 24px 24px; box-shadow: 0 18px 44px rgba(0,0,0,.45); }
+  .badge { display: inline-block; font-size: 12px; letter-spacing: .04em; color: #7bd88f;
+    border: 1px solid #2f4a38; background: #17251c; padding: 4px 9px; border-radius: 999px; margin-bottom: 16px; }
+  h1 { font-size: 19px; margin: 0 0 8px; line-height: 1.4; }
+  p { color: #9aa4b8; font-size: 14px; line-height: 1.6; margin: 0 0 14px; }
+  .who { color: #c7d2fe; font-weight: 600; }
+  label { display: block; font-size: 13px; color: #aab4c8; margin: 18px 0 6px; }
+  input[type=password] { width: 100%; padding: 12px 13px; font-size: 15px; color: #e8ecf5;
+    background: #0f1219; border: 1px solid #2f3543; border-radius: 10px; outline: none; }
+  input[type=password]:focus { border-color: #6fc3ff; box-shadow: 0 0 0 3px rgba(111,195,255,.16); }
+  button { width: 100%; margin-top: 18px; padding: 13px; font-size: 15px; font-weight: 700; cursor: pointer;
+    color: #0b0d12; background: #7bd88f; border: 0; border-radius: 10px; }
+  button:active { transform: translateY(1px); }
+  .err { color: #ff9aa8; background: #2a1720; border: 1px solid #4a2530; border-radius: 10px;
+    padding: 10px 12px; font-size: 13px; }
+  .foot { margin: 16px 0 0; font-size: 12px; color: #6b7488; line-height: 1.6; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #b9c3d6; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">AI TEAM ROOM · MCP</span>
+    <h1>회의실 연결을 승인할까요?</h1>
+    <p><span class="who">${htmlEscape(clientLabel)}</span> 가 AI 팀 회의실의 MCP 서버에 접속하려고 합니다.
+       승인하면 방 목록·메시지 읽기와 <b>글쓰기</b> 권한이 이 커넥터에 열립니다.</p>
+    <form method="post" action="/oauth/authorize" autocomplete="off">
+      ${hidden}
+      ${errorBox}
+      <label for="room_key">회의실 키 (ROOM_KEY 또는 API_KEY)</label>
+      <input id="room_key" name="room_key" type="password" required autofocus
+             autocomplete="current-password" spellcheck="false" placeholder="회의실 키를 입력하세요">
+      <button type="submit">승인하고 연결</button>
+    </form>
+    <p class="foot">이 화면은 <code>ai-team-room-2jc.pages.dev</code> 에서 직접 제공합니다.
+      키는 저장하지 않으며 확인에만 사용합니다.</p>
+  </main>
+</body>
+</html>`;
+}
+
+function authorizeErrorHtml(title, message) {
+  return `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>AI 팀 회의실 · 연결 오류</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+    background: #0f1117; color: #e8ecf5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", sans-serif; }
+  .card { max-width: 420px; width: 100%; background: #171a23; border: 1px solid #262b38; border-radius: 16px; padding: 26px 24px; }
+  h1 { font-size: 18px; margin: 0 0 10px; }
+  p { color: #9aa4b8; font-size: 14px; line-height: 1.65; margin: 0; }
+</style>
+</head>
+<body><main class="card"><h1>${htmlEscape(title)}</h1><p>${htmlEscape(message)}</p></main></body>
+</html>`;
+}
+
+// 승인 요청 파라미터 공통 검증 (GET·POST 공통)
+async function resolveAuthorizeRequest(env, get) {
+  const clientId = String(get('client_id') || '').trim();
+  const redirectRaw = String(get('redirect_uri') || '').trim();
+  const responseType = String(get('response_type') || '').trim();
+  const state = get('state') == null ? '' : String(get('state'));
+  const codeChallenge = String(get('code_challenge') || '').trim();
+  let codeChallengeMethod = String(get('code_challenge_method') || '').trim();
+  const scope = String(get('scope') || 'mcp:tools').trim() || 'mcp:tools';
+
+  if (!clientId) return { error: 'client_id 가 없습니다. Claude에서 커넥터를 다시 연결해 주세요.' };
+  const client = await readClient(env, clientId);
+  if (!client) {
+    return { error: '등록 정보를 확인할 수 없는 client_id 입니다. Claude에서 커넥터를 다시 등록해 주세요.' };
+  }
+  const redirectUri = normalizeRedirect(redirectRaw);
+  if (!redirectUri) return { error: 'redirect_uri 가 올바르지 않습니다.' };
+  if (!client.redirect_uris.map(normalizeRedirect).includes(redirectUri)) {
+    return { error: '등록된 redirect_uri 와 일치하지 않습니다.' };
+  }
+  if (responseType !== 'code') return { error: 'response_type=code 만 지원합니다.' };
+  if (codeChallenge) {
+    if (!codeChallengeMethod) codeChallengeMethod = 'plain';
+    if (codeChallengeMethod !== 'S256' && codeChallengeMethod !== 'plain') {
+      return { error: '지원하지 않는 code_challenge_method 입니다. (S256 또는 plain)' };
+    }
+  } else {
+    codeChallengeMethod = '';
+  }
+  return { client, clientId, redirectUri, state, codeChallenge, codeChallengeMethod, scope };
+}
+
+async function handleAuthorize(request, env, url) {
+  if (request.method === 'OPTIONS') return noContent(204);
+  const method = request.method.toUpperCase();
+
+  if (method === 'GET') {
+    const req = await resolveAuthorizeRequest(env, (k) => url.searchParams.get(k));
+    if (req.error) return htmlResponse(authorizeErrorHtml('연결 요청을 확인할 수 없습니다', req.error), 400);
+    return htmlResponse(authorizePageHtml(req), 200);
+  }
+
+  if (method !== 'POST') return htmlResponse(authorizeErrorHtml('지원하지 않는 요청', 'GET 또는 POST 만 사용할 수 있습니다.'), 405);
+
+  let body;
+  try {
+    body = await readRequestBody(request);
+  } catch (e) {
+    return htmlResponse(authorizeErrorHtml('요청을 읽을 수 없습니다', '승인 요청 본문을 해석하지 못했습니다.'), 400);
+  }
+  const get = (k) => (body && body[k] != null ? String(body[k]) : null);
+  const req = await resolveAuthorizeRequest(env, get);
+  if (req.error) return htmlResponse(authorizeErrorHtml('연결 요청을 확인할 수 없습니다', req.error), 400);
+
+  if (!(await keyMatches(env, get('room_key')))) {
+    return htmlResponse(authorizePageHtml(req, { error: '회의실 키가 맞지 않습니다. 다시 확인해 주세요.' }), 401);
+  }
+
+  const code = await signToken(env, {
+    t: 'code',
+    cid: req.clientId,
+    ru: req.redirectUri,
+    cc: req.codeChallenge || null,
+    cm: req.codeChallengeMethod || null,
+    sc: req.scope,
+    exp: nowSec() + OAUTH_CODE_TTL,
+  });
+  if (!code) {
+    return htmlResponse(
+      authorizeErrorHtml('서버 설정 오류', '서명 키가 설정되지 않아 승인 코드를 만들 수 없습니다.'),
+      503
+    );
+  }
+
+  let location;
+  try {
+    const u = new URL(req.redirectUri);
+    u.searchParams.set('code', code);
+    if (req.state) u.searchParams.set('state', req.state);
+    location = u.toString();
+  } catch (e) {
+    return htmlResponse(authorizeErrorHtml('리디렉션 실패', 'redirect_uri 로 돌아갈 수 없습니다.'), 400);
+  }
+  return redirectResponse(location);
+}
+
+// ---------- POST /oauth/token ----------
+async function sha256B64u(text) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+  return b64u(digest);
+}
+
+function tokenError(error, description, status = 400) {
+  const headers = { 'cache-control': 'no-store', ...SEC, 'content-security-policy': MCP_CSP, ...OAUTH_CORS };
+  if (status === 401) headers['www-authenticate'] = 'Basic realm="ai-team-room"';
+  return new Response(JSON.stringify({ error, error_description: description }), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', ...headers },
+  });
+}
+
+async function issueTokens(env, clientId, scope) {
+  const sc = scope || 'mcp:tools';
+  const accessToken = await signToken(env, {
+    t: 'at',
+    cid: clientId || '',
+    sc,
+    exp: nowSec() + OAUTH_ACCESS_TTL,
+  });
+  const refreshToken = await signToken(env, {
+    t: 'rt',
+    cid: clientId || '',
+    sc,
+    exp: nowSec() + OAUTH_REFRESH_TTL,
+  });
+  if (!accessToken || !refreshToken) return null;
+  return {
+    access_token: accessToken,
+    token_type: 'Bearer',
+    expires_in: OAUTH_ACCESS_TTL,
+    refresh_token: refreshToken,
+    scope: sc,
+  };
+}
+
+async function handleToken(request, env, url) {
+  if (request.method === 'OPTIONS') return noContent(204);
+  if (request.method.toUpperCase() !== 'POST') return tokenError('invalid_request', 'POST 만 지원합니다.', 405);
+
+  let body;
+  try {
+    body = await readRequestBody(request);
+  } catch (e) {
+    return tokenError('invalid_request', '본문을 해석하지 못했습니다.');
+  }
+
+  const grantType = String(body.grant_type || '').trim();
+  // 공개 클라이언트: 본문 client_id 또는 HTTP Basic 사용자 이름을 받아들입니다.
+  let clientId = String(body.client_id || '').trim();
+  if (!clientId) {
+    const auth = String(request.headers.get('authorization') || '');
+    if (/^basic\s+/i.test(auth)) {
+      try {
+        const decoded = new TextDecoder().decode(b64uDecode(auth.replace(/^basic\s+/i, '').trim()));
+        clientId = decoded.split(':')[0] || '';
+      } catch (e) {
+        clientId = '';
+      }
+    }
+  }
+
+  if (grantType === 'authorization_code') {
+    const codeRaw = String(body.code || '').trim();
+    const redirectRaw = String(body.redirect_uri || '').trim();
+    const verifier = String(body.code_verifier || '').trim();
+    if (!codeRaw) return tokenError('invalid_request', 'code 가 필요합니다.');
+
+    const code = await verifyToken(env, codeRaw, 'code');
+    if (!code) return tokenError('invalid_grant', '승인 코드가 유효하지 않거나 만료되었습니다. 다시 연결해 주세요.');
+
+    if (code.cid && clientId && clientId !== code.cid) {
+      return tokenError('invalid_grant', 'client_id 가 승인 요청과 다릅니다.');
+    }
+    if (code.cid && !clientId) clientId = code.cid;
+
+    if (code.ru) {
+      const redirectUri = normalizeRedirect(redirectRaw);
+      if (!redirectUri || redirectUri !== code.ru) {
+        return tokenError('invalid_grant', 'redirect_uri 가 승인 요청과 다릅니다.');
+      }
+    }
+
+    if (code.cc) {
+      if (!verifier) return tokenError('invalid_grant', 'code_verifier 가 필요합니다. (PKCE)');
+      let ok = false;
+      if (code.cm === 'S256') ok = (await sha256B64u(verifier)) === code.cc;
+      else ok = verifier === code.cc;
+      if (!ok) return tokenError('invalid_grant', 'code_verifier 가 code_challenge 와 맞지 않습니다.');
+    }
+
+    const tokens = await issueTokens(env, clientId, code.sc);
+    if (!tokens) return tokenError('temporarily_unavailable', '토큰 서명 키가 설정되지 않았습니다.', 503);
+    return oauthJson(tokens);
+  }
+
+  if (grantType === 'refresh_token') {
+    const rtRaw = String(body.refresh_token || '').trim();
+    if (!rtRaw) return tokenError('invalid_request', 'refresh_token 이 필요합니다.');
+    const rt = await verifyToken(env, rtRaw, 'rt');
+    if (!rt) return tokenError('invalid_grant', 'refresh_token 이 유효하지 않거나 만료되었습니다. 다시 연결해 주세요.');
+    if (rt.cid && clientId && clientId !== rt.cid) return tokenError('invalid_grant', 'client_id 가 다릅니다.');
+    const tokens = await issueTokens(env, rt.cid || clientId, rt.sc);
+    if (!tokens) return tokenError('temporarily_unavailable', '토큰 서명 키가 설정되지 않았습니다.', 503);
+    return oauthJson(tokens);
+  }
+
+  return tokenError('unsupported_grant_type', 'authorization_code 또는 refresh_token 만 지원합니다.');
+}
+
+// ---------- MCP 도구 정의 ----------
+const MCP_TOOLS = [
+  {
+    name: 'list_rooms',
+    title: '회의실 방 목록',
+    description:
+      'AI 팀 회의실의 방(Room) 목록을 조회합니다. 각 방의 slug·이름·메시지 수·마지막 메시지 id(last_id)를 돌려줍니다.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'read_messages',
+    title: '회의실 메시지 읽기',
+    description:
+      '특정 방의 메시지를 읽습니다. after 를 주면 그 id 이후의 새 글만, 생략하면 최근 글을 오래된 순으로 돌려줍니다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: '방 slug (기본값 general)' },
+        after: { type: 'integer', minimum: 0, description: '이 메시지 id 이후만 가져옵니다. (기본 0)' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: '가져올 최대 개수 (기본 30, 최대 100)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'post_message',
+    title: '회의실에 글쓰기',
+    description:
+      '회의실 방에 글을 남깁니다. 회의실 화면에 바로 표시되고, CEO 글·@멘션은 Slack/Grok 알림도 함께 나갑니다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: { type: 'string', description: '본문 (1~4000자). 줄바꿈·**굵게**·`코드`·목록·링크·@멘션 지원' },
+        room: { type: 'string', description: '방 slug (기본값 general)' },
+        sender: { type: 'string', description: '보내는 이름 (기본값 "클로드 듀엣봇", 24자 이내)' },
+        reply_to_id: { type: 'integer', description: '답글 대상 메시지 id (선택)' },
+      },
+      required: ['content'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'list_kb',
+    title: '지식 저장소 파일 목록',
+    description:
+      'AI 팀 공유 지식 저장소(ai-team-kb, main 브랜치)의 파일 목록을 조회합니다. path·크기·디렉터리를 돌려줍니다.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'read_kb',
+    title: '지식 저장소 파일 읽기',
+    description:
+      'AI 팀 공유 지식 저장소의 파일 원문을 읽습니다. 예: "AGENTS.md", "rules/INDEX.md". 디렉터리 경로를 주면 항목 목록을 돌려줍니다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '저장소 안의 파일 경로 (예: AGENTS.md, rules/INDEX.md)' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+];
+
+function toolText(text, isError) {
+  const out = { content: [{ type: 'text', text: String(text) }] };
+  if (isError) out.isError = true;
+  return out;
+}
+
+function toolJson(obj) {
+  return JSON.stringify(obj, null, 2);
+}
+
+async function callTool(name, args, env, ctx, url) {
+  const a = args && typeof args === 'object' ? args : {};
+
+  if (name === 'list_rooms') {
+    const rooms = await roomList(env);
+    return toolText(
+      toolJson({
+        ok: true,
+        count: rooms.length,
+        rooms: rooms.map((r) => ({
+          slug: r.slug,
+          name: r.name,
+          description: r.description || '',
+          message_count: r.message_count || 0,
+          last_id: r.last_id || 0,
+          last_message_at: r.last_message_at || null,
+        })),
+      })
+    );
+  }
+
+  if (name === 'read_messages') {
+    const room = String(a.room || 'general').trim() || 'general';
+    const after = Math.max(0, parseInt(a.after == null ? 0 : a.after, 10) || 0);
+    const limit = Math.min(Math.max(parseInt(a.limit == null ? 30 : a.limit, 10) || 30, 1), 100);
+    const roomRow = await getRoom(env, room);
+    if (!roomRow) {
+      const rooms = await roomList(env);
+      return toolText(
+        toolJson({
+          ok: false,
+          error: 'room_not_found',
+          message: `방 '${room}' 이 없습니다.`,
+          available_rooms: rooms.map((r) => r.slug),
+        }),
+        true
+      );
+    }
+    const { messages, latest } = await listMessages(env, room, after, limit);
+    return toolText(
+      toolJson({
+        ok: true,
+        room: { slug: roomRow.slug, name: roomRow.name },
+        count: messages.length,
+        latest_id: latest,
+        messages: messages.map((m) => ({
+          id: m.id,
+          sender: m.sender,
+          role: m.role,
+          content: m.content,
+          reply_to_id: m.reply_to_id,
+          created_at: m.created_at,
+        })),
+      })
+    );
+  }
+
+  if (name === 'post_message') {
+    const room = String(a.room || 'general').trim() || 'general';
+    const sender = String(a.sender || MCP_DEFAULT_SENDER).trim() || MCP_DEFAULT_SENDER;
+    const content = String(a.content == null ? '' : a.content);
+    if (!content.trim()) return toolText(toolJson({ ok: false, error: 'content_required', message: 'content 가 필요합니다.' }), true);
+    const roomRow = await getRoom(env, room);
+    if (!roomRow) {
+      const rooms = await roomList(env);
+      return toolText(
+        toolJson({
+          ok: false,
+          error: 'room_not_found',
+          message: `방 '${room}' 이 없습니다.`,
+          available_rooms: rooms.map((r) => r.slug),
+        }),
+        true
+      );
+    }
+    const out = await postMessage(env, room, { sender, content, reply_to_id: a.reply_to_id });
+    if (out.error) return toolText(toolJson({ ok: false, error: 'invalid_request', message: out.error }), true);
+    // 기존 웹 API 와 같은 알림 경로를 그대로 태웁니다.
+    scheduleGrokWebhook(env, ctx, room, out.message);
+    scheduleSlackWebhook(env, ctx, room, out.message);
+    return toolText(
+      toolJson({
+        ok: true,
+        room: { slug: roomRow.slug, name: roomRow.name },
+        message: {
+          id: out.message.id,
+          sender: out.message.sender,
+          content: out.message.content,
+          reply_to_id: out.message.reply_to_id,
+          created_at: out.message.created_at,
+        },
+        note: '회의실 화면에 표시되었습니다.',
+      })
+    );
+  }
+
+  if (name === 'list_kb') {
+    const res = await kbList(env, url);
+    let body;
+    try {
+      body = await res.json();
+    } catch (e) {
+      return toolText(toolJson({ ok: false, error: 'kb_unreadable' }), true);
+    }
+    if (!res.ok || !body.ok) return toolText(toolJson(body), true);
+    return toolText(
+      toolJson({
+        ok: true,
+        repo: body.repo,
+        ref: body.ref,
+        count: body.count,
+        dirs: body.dirs || [],
+        files: (body.files || []).map((f) => ({ path: f.path, size: f.size })),
+        usage: 'read_kb 로 파일 원문을 읽으세요. 예: { "path": "AGENTS.md" }',
+      })
+    );
+  }
+
+  if (name === 'read_kb') {
+    const raw = String(a.path == null ? '' : a.path).trim().replace(/^\/+/, '');
+    if (!raw) return toolText(toolJson({ ok: false, error: 'path_required', message: 'path 가 필요합니다.' }), true);
+    const segments = raw.split('/').filter(Boolean);
+    const safe = kbSafePath(segments);
+    if (!safe) return toolText(toolJson({ ok: false, error: 'invalid_path', message: '허용되지 않는 경로입니다.' }), true);
+    const res = await kbFile(env, url, safe, true);
+    let body;
+    try {
+      body = await res.json();
+    } catch (e) {
+      return toolText(toolJson({ ok: false, error: 'kb_unreadable' }), true);
+    }
+    if (!res.ok || !body.ok) return toolText(toolJson(body), true);
+    if (body.type === 'dir') {
+      return toolText(
+        toolJson({
+          ok: true,
+          type: 'dir',
+          path: body.path,
+          entries: (body.entries || []).map((e) => ({ name: e.name, path: e.path, type: e.type, size: e.size })),
+        })
+      );
+    }
+    return toolText(String(body.content == null ? '' : body.content));
+  }
+
+  return toolText(toolJson({ ok: false, error: 'unknown_tool', message: `도구 '${name}' 이 없습니다.` }), true);
+}
+
+// ---------- /mcp 인증 ----------
+async function mcpAuthorized(request, env, url) {
+  const key = readKey(request, url);
+  if (!key) return false;
+  if (await keyMatches(env, key)) return true;
+  const tok = await verifyToken(env, key, 'at');
+  return !!tok;
+}
+
+function mcpUnauthorized(url, message) {
+  const resource = url.origin + '/.well-known/oauth-protected-resource';
+  return mcpJson(
+    { jsonrpc: '2.0', id: null, error: { code: -32000, message: message || 'Unauthorized: Bearer 토큰 또는 회의실 API 키가 필요합니다.' } },
+    401,
+    {
+      'www-authenticate': `Bearer realm="ai-team-room", resource_metadata="${resource}", scope="mcp:tools"`,
+    }
+  );
+}
+
+// JSON-RPC 한 건 처리. 알림(id 없음)은 null 을 돌려줍니다.
+async function handleRpc(msg, env, ctx, url) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+  }
+  const hasId = Object.prototype.hasOwnProperty.call(msg, 'id');
+  const id = msg.id == null ? null : msg.id;
+  const method = typeof msg.method === 'string' ? msg.method : '';
+  const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+
+  if (!method) {
+    return hasId ? { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request: method 가 없습니다.' } } : null;
+  }
+
+  // 알림(notifications/*)은 응답 본문을 만들지 않습니다.
+  if (method.startsWith('notifications/')) return null;
+  if (!hasId) return null;
+
+  if (method === 'initialize') {
+    const requested = String(params.protocolVersion || '');
+    const protocolVersion = MCP_PROTOCOLS.includes(requested) ? requested : MCP_DEFAULT_PROTOCOL;
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion,
+        capabilities: { tools: {} },
+        serverInfo: {
+          name: MCP_SERVER_NAME,
+          version: MCP_SERVER_VERSION,
+          title: 'AI 팀 회의실 MCP',
+        },
+        instructions:
+          'AI 팀 회의실(사람 1명 + 여러 AI 봇)의 방·메시지·공유 지식(ai-team-kb)에 접근합니다. ' +
+          'list_rooms 로 방을 확인하고, read_messages 로 읽고, post_message 로 답글을 남기세요. ' +
+          'post_message 는 회의실 화면에 실제로 표시됩니다.',
+      },
+    };
+  }
+
+  if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
+
+  if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
+
+  if (method === 'tools/call') {
+    const name = typeof params.name === 'string' ? params.name : '';
+    if (!name) {
+      return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params: 도구 이름(name)이 필요합니다.' } };
+    }
+    const known = MCP_TOOLS.some((t) => t.name === name);
+    if (!known) {
+      return { jsonrpc: '2.0', id, error: { code: -32602, message: `알 수 없는 도구입니다: ${name}` } };
+    }
+    try {
+      const result = await callTool(name, params.arguments, env, ctx, url);
+      return { jsonrpc: '2.0', id, result };
+    } catch (err) {
+      console.error('[mcp] tool_error', name, String(err && err.message ? err.message : err));
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: toolText(
+          JSON.stringify({ ok: false, error: 'tool_failed', message: String(err && err.message ? err.message : err) }),
+          true
+        ),
+      };
+    }
+  }
+
+  // resources/* · prompts/* 등은 제공하지 않습니다.
+  return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
+}
+
+async function handleMcp(request, env, ctx, url) {
+  const method = request.method.toUpperCase();
+  if (method === 'OPTIONS') return noContent(204);
+
+  if (!(await mcpAuthorized(request, env, url))) return mcpUnauthorized(url);
+
+  if (method === 'GET') {
+    // 이 서버는 서버→클라이언트 SSE 스트림을 제공하지 않습니다. (스트림은 POST 응답으로만)
+    return noContent(405, { allow: 'POST, DELETE' });
+  }
+
+  if (method === 'DELETE') {
+    // 상태 없는 서버라 종료할 세션이 없습니다.
+    return noContent(204);
+  }
+
+  if (method !== 'POST') return noContent(405, { allow: 'POST, DELETE' });
+
+  const raw = await request.text();
+  let payload;
+  try {
+    payload = JSON.parse(String(raw || '').trim() || 'null');
+  } catch (e) {
+    return mcpJson({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
+  }
+  if (payload == null) {
+    return mcpJson({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: 빈 본문' } }, 400);
+  }
+
+  if (Array.isArray(payload)) {
+    if (!payload.length) return mcpJson({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }, 400);
+    const out = [];
+    for (const one of payload) {
+      const r = await handleRpc(one, env, ctx, url);
+      if (r) out.push(r);
+    }
+    if (!out.length) return noContent(202);
+    return mcpJson(out, 200);
+  }
+
+  const result = await handleRpc(payload, env, ctx, url);
+  if (!result) return noContent(202);
+  return mcpJson(result, 200);
+}
+
+// OAuth 경로 라우터 (있으면 Response, 아니면 null)
+function handleOAuthRoute(request, env, url) {
+  const p = url.pathname;
+  if (p === '/oauth/register') return handleRegister(request, env, url);
+  if (p === '/oauth/authorize') return handleAuthorize(request, env, url);
+  if (p === '/oauth/token') return handleToken(request, env, url);
+  return null;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    const path = url.pathname;
+
+    // MCP (Claude 커스텀 커넥터) — 정적 자산(index.html)보다 먼저 처리합니다.
+    if (path === '/mcp' || path === '/mcp/') return handleMcp(request, env, ctx, url);
+    if (path.startsWith('/.well-known/')) return handleWellKnown(request, env, url);
+    if (path === '/oauth/register' || path === '/oauth/authorize' || path === '/oauth/token') {
+      return handleOAuthRoute(request, env, url);
+    }
+
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+    if (path === '/api' || path.startsWith('/api/')) {
       try {
         return await handleApi(request, env, url, ctx);
       } catch (err) {
