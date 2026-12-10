@@ -296,7 +296,7 @@ check(html.includes('name="room_key"') && html.includes('type="text"'), '키 입
 check(html.includes('name="code_challenge"') && html.includes('value="' + PKCE_CHALLENGE + '"'), 'PKCE 값 hidden 전달');
 check(html.includes('value="st-123"'), 'state hidden 전달');
 check(!/<script/i.test(html), '스크립트 없는 form POST');
-check(res.headers.get('content-security-policy').includes("form-action 'self'"), 'CSP form-action self');
+check(!res.headers.get('content-security-policy').includes('form-action'), 'CSP form-action 미지정 (302 콜백 허용)');
 check(res.headers.get('cache-control') === 'no-store', '승인 화면 no-store');
 
 // 등록되지 않은 redirect_uri → 리디렉션 없이 400
