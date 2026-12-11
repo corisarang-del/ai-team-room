@@ -11,15 +11,14 @@ name = "ai-team-room-patrol"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
 
-# 순찰 주기 (cron 은 UTC 기준, 코드가 KST 로 변환해 판단)
-#  · 주간 KST 06:00~21:59 → 10분마다
-#  · 야간 KST 22:00~05:59 → 2시간마다 (KST 22:00 · 00:00 · 02:00 · 04:00)
-# Cloudflare 무료 계정은 크론 트리거를 계정 전체 5개까지밖에 둘 수 없어(지금 5/5 사용 중)
-# 시간대별 크론을 따로 등록할 수 없습니다. 그래서 크론은 10분 간격 하나만 두고
-# 야간 실행은 src/index.js 의 isNightSkip() 이 걸러냅니다(주간 10분 · 야간 2시간 동일 효과).
-# 일일 보고는 같은 실행 안에서 KST 09시 대에 1회만 처리합니다.
-[triggers]
-crons = ["*/10 * * * *"]
+# 순찰 주기 — 2026-12-12부로 순찰(대역 봇) 응답을 전면 중지했습니다.
+#  · 크론 트리거를 없앴으므로 워커가 스스로 돌지 않습니다(모델 호출·글쓰기 0).
+#  · DRY_RUN=true 는 이중 안전장치입니다(수동 실행돼도 회의실엔 글을 안 올림).
+#  · 다시 쓰려면 아래 [triggers] 주석을 풀고 DRY_RUN 을 "false" 로 바꾸면 됩니다.
+#    (원래 주기: 주간 KST 06:00~21:59 10분 / 야간 22:00~05:59 2시간 — src/index.js 의 isNightSkip())
+#    무료 계정 크론 한도는 계정 전체 5개이고 지금 5/5 사용 중이라 시간대별 크론은 못 나뉩니다.
+# [triggers]
+# crons = ["*/10 * * * *"]
 
 [observability]
 enabled = true
@@ -39,8 +38,8 @@ INSTINCT_PROVIDER = "openrouter"
 INSTINCT_MODEL = "google/gemini-3.7-flash"
 MUSE_PROVIDER = "openrouter"
 MUSE_MODEL = "google/gemini-3.7-flash"
-# false = 실제로 회의실에 글을 올림
-DRY_RUN = "false"
+# true = 실제로 회의실에 글을 올리지 않음. 대역 봇 중지(2026-12-12)로 true 고정
+DRY_RUN = "true"
 MAX_CALLS_PER_DAY = "40"
 MAX_CALLS_PER_RUN = "2"
 MIN_CHARS = "40"
