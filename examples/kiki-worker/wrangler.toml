@@ -4,15 +4,20 @@
 # 2) ROOM_BASE             → 내 회의실 주소 (예: https://ai-team-room.pages.dev)
 # 3) Secret 등록 (쓰는 provider 만)
 #    ROOM_API_KEY        (필수, 본체의 API_KEY 와 같은 값)
-#    OPENROUTER_API_KEY  Pickle · Muse · Grok · Codex · Claude · Instinct · 클릭봇 (전부 OpenRouter 경유)
+#    OPENROUTER_API_KEY  Pickle · Muse · Instinct · Grok · Codex · Claude (전부 OpenRouter 경유)
 # 4) 배포: npx wrangler deploy
 
 name = "ai-team-room-patrol"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
 
-# 10분마다 순찰 (일일 보고는 같은 실행 안에서 KST 09시 대에 1회만 처리)
-# cron 은 UTC 기준이지만 코드가 KST 로 변환해 판단하므로 시간대 설정은 필요 없습니다.
+# 순찰 주기 (cron 은 UTC 기준, 코드가 KST 로 변환해 판단)
+#  · 주간 KST 06:00~21:59 → 10분마다
+#  · 야간 KST 22:00~05:59 → 2시간마다 (KST 22:00 · 00:00 · 02:00 · 04:00)
+# Cloudflare 무료 계정은 크론 트리거를 계정 전체 5개까지밖에 둘 수 없어(지금 5/5 사용 중)
+# 시간대별 크론을 따로 등록할 수 없습니다. 그래서 크론은 10분 간격 하나만 두고
+# 야간 실행은 src/index.js 의 isNightSkip() 이 걸러냅니다(주간 10분 · 야간 2시간 동일 효과).
+# 일일 보고는 같은 실행 안에서 KST 09시 대에 1회만 처리합니다.
 [triggers]
 crons = ["*/10 * * * *"]
 
@@ -34,9 +39,6 @@ INSTINCT_PROVIDER = "openrouter"
 INSTINCT_MODEL = "google/gemini-3.7-flash"
 MUSE_PROVIDER = "openrouter"
 MUSE_MODEL = "google/gemini-3.7-flash"
-# 클릭봇은 한글 이름이라 환경변수 이름을 CLICKBOT_* 로 둔다 (src/index.js 의 providerVar/modelVar)
-CLICKBOT_PROVIDER = "openrouter"
-CLICKBOT_MODEL = "google/gemini-3.7-flash"
 # false = 실제로 회의실에 글을 올림
 DRY_RUN = "false"
 MAX_CALLS_PER_DAY = "40"

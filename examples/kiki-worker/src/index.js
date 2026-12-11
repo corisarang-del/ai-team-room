@@ -9,9 +9,8 @@
 // - 같은 문제를 두 번 지적하지 않도록, 같은 실행에서 먼저 지적된 내용을 뒤 AI 에게 보여 주고
 //   겹치면 SKIP 하게 합니다.
 //
-// 참여 AI 7명 (회의실 본체의 AGENTS · SENDERS 와 같은 이름)
-//   Pickle · Muse · Grok · Codex · Claude · Instinct · 클릭봇
-//   (클릭봇은 한글 이름이라 환경변수가 CLICKBOT_PROVIDER / CLICKBOT_MODEL 로 들어옵니다)
+// 참여 AI 6명 (회의실 본체의 AGENTS · SENDERS 와 같은 이름)
+//   Pickle · Muse · Grok · Codex · Claude · Instinct
 //
 // 준비물 (Secrets)
 // - ROOM_API_KEY      : 회의실 API 키 (필수)
@@ -27,8 +26,6 @@
 //   <이름>_MODEL    (모델 이름)
 //   <이름>_API_KEY  (그 AI 전용 키)
 // 예) PICKLE_PROVIDER=openai, PICKLE_MODEL=gpt-4.1-mini
-// 한글 이름 AI 는 providerVar / modelVar / apiKeyVar 로 영문 환경변수 이름을 지정합니다.
-// 예) 클릭봇 → providerVar: 'CLICKBOT_PROVIDER', modelVar: 'CLICKBOT_MODEL'
 //
 // 회의실 API (../.. 의 _worker.js)
 //   GET  /api/rooms                      -> { ok, rooms:[{ slug, name, last_id, ... }] }
@@ -118,17 +115,6 @@ export const PERSONAS = [
     forceOnMention: false,
     role: '팀의 직관/전략/검증 담당 "Instinct"다. 숫자·돈·일정에서 눈에 띄게 어긋난 것을 먼저 짚는다.',
   },
-  {
-    name: '클릭봇',
-    provider: 'openrouter',
-    providerVar: 'CLICKBOT_PROVIDER', // 한글 이름 → 영문 환경변수 이름을 따로 지정
-    modelVar: 'CLICKBOT_MODEL',
-    apiKeyVar: 'CLICKBOT_API_KEY',
-    defaultModel: 'google/gemini-3.7-flash',
-    badge: '🖱️ 클릭봇',
-    forceOnMention: true,
-    role: '팀의 실행/모바일 자동화 검토 담당 "클릭봇"이다. 회의실 토론에서 실행 가능성, 사용자 동선, 모바일/웹 UI 확인 포인트를 짚는다. 단, 클라우드 순찰 워커로 응답 중이므로 실제 휴대폰 조작·모바일유즈 작업은 직접 수행할 수 없음을 전제로 답한다.',
-  },
 ];
 
 // 자동 순찰이 쓴 글의 시작 표시. 이걸로 시작하는 글에는 어느 AI 도 반응하지 않는다.
@@ -141,18 +127,26 @@ const UA = 'ai-team-room-agent/1.0';
 
 export const dateKST = (d) => new Date(d.getTime() + KST_MS).toISOString().slice(0, 10);
 export const hourKST = (d) => new Date(d.getTime() + KST_MS).getUTCHours();
+export const minuteKST = (d) => new Date(d.getTime() + KST_MS).getUTCMinutes();
+
+// 순찰 주기 — 크론 트리거는 10분 간격 하나만 두고, 야간은 코드에서 걸러냅니다.
+//  · 주간(KST 06:00~21:59): 10분마다
+//  · 야간(KST 22:00~05:59): 2시간마다 → KST 22:00 · 00:00 · 02:00 · 04:00 (정시·짝수 시)
+// 이렇게 하는 이유: Cloudflare 무료 계정은 크론 트리거를 계정 전체 5개까지만 둘 수 있고
+// 지금 5개를 다 쓰고 있어(순찰·slack-notifier·sungong-api) 시간대별 크론을 따로 등록할 자리가 없습니다.
+// 10분 크론은 그대로 두고 야간에는 가벼운 실행만 걸러내므로 방 조회·모델 호출은 주간 10분·야간 2시간 주기로만 일어납니다.
+export function isNightSkip(now) {
+  const h = hourKST(now);
+  if (!(h >= 22 || h < 6)) return false; // 주간
+  return !(minuteKST(now) === 0 && h % 2 === 0); // 야간에는 정시·짝수 시에만 실행
+}
 
 // 이 AI 가 쓸 provider / 모델 / 키 (개별 환경변수 > PERSONAS 기본값)
 export function personaConfig(env, p) {
-  const upper = String(p.name).toUpperCase();
-  // 한글 이름(클릭봇 등)은 toUpperCase() 로 환경변수 이름을 만들 수 없으므로
-  // providerVar / modelVar / apiKeyVar 를 먼저 봅니다.
-  const provider = String(
-    env[p.providerVar || `${upper}_PROVIDER`] || p.provider || 'openrouter'
-  ).toLowerCase();
+  const provider = String(env[`${p.name.toUpperCase()}_PROVIDER`] || p.provider || 'openrouter').toLowerCase();
   const meta = PROVIDERS[provider] || PROVIDERS.openrouter;
-  const apiKey = env[p.apiKeyVar || `${upper}_API_KEY`] || env[meta.keyVar] || '';
-  const model = env[p.modelVar] || env[`${upper}_MODEL`] || p.defaultModel || meta.defaultModel;
+  const apiKey = env[`${p.name.toUpperCase()}_API_KEY`] || env[meta.keyVar] || '';
+  const model = env[p.modelVar] || env[`${p.name.toUpperCase()}_MODEL`] || p.defaultModel || meta.defaultModel;
   return { provider: PROVIDERS[provider] ? provider : 'openrouter', meta, apiKey, model };
 }
 
@@ -330,6 +324,10 @@ export function parseAnswer(text, validIds) {
 
 // ---------- 메인 ----------
 export async function run(env, now = new Date()) {
+  if (isNightSkip(now)) {
+    log('skip_night', { kst_hour: hourKST(now), kst_minute: minuteKST(now) });
+    return { skipped: 'night' };
+  }
   const c = cfg(env);
   if (!env.ROOM_API_KEY || !env.STATE) throw new Error('missing ROOM_API_KEY or STATE binding');
   const active = activePersonas(env);
