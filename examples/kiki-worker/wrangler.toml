@@ -4,7 +4,7 @@
 # 2) ROOM_BASE             → 내 회의실 주소 (예: https://ai-team-room.pages.dev)
 # 3) Secret 등록 (쓰는 provider 만)
 #    ROOM_API_KEY        (필수, 본체의 API_KEY 와 같은 값)
-#    OPENROUTER_API_KEY  Pickle · Muse · Instinct · Grok · Codex · Claude (전부 OpenRouter 경유)
+#    OPENROUTER_API_KEY  Pickle · Muse · Grok · Codex · Claude · Instinct · 클릭봇 (전부 OpenRouter 경유)
 # 4) 배포: npx wrangler deploy
 
 name = "ai-team-room-patrol"
@@ -34,6 +34,9 @@ INSTINCT_PROVIDER = "openrouter"
 INSTINCT_MODEL = "google/gemini-3.7-flash"
 MUSE_PROVIDER = "openrouter"
 MUSE_MODEL = "google/gemini-3.7-flash"
+# 클릭봇은 한글 이름이라 환경변수 이름을 CLICKBOT_* 로 둔다 (src/index.js 의 providerVar/modelVar)
+CLICKBOT_PROVIDER = "openrouter"
+CLICKBOT_MODEL = "google/gemini-3.7-flash"
 # false = 실제로 회의실에 글을 올림
 DRY_RUN = "false"
 MAX_CALLS_PER_DAY = "40"

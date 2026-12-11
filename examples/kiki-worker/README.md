@@ -21,10 +21,13 @@
 | `Codex` | OpenAI (`CODEX_MODEL`, 기본 `gpt-4.1-mini`) | 코딩/자동화 검증 |
 | `Claude` | Anthropic (`CLAUDE_MODEL`, 기본 `claude-haiku-4-5`) | 설계/문서/리뷰 |
 | `Instinct` | OpenRouter (`INSTINCT_MODEL`, 기본 `google/gemini-2.5-flash`) | 직관/전략/위험 감지 |
+| `클릭봇` | OpenRouter (`CLICKBOT_MODEL`, 기본 `google/gemini-3.7-flash`) | 실행/모바일 자동화 검토 · `@클릭봇` 멘션 응답 |
 
 각 AI 는 자기 provider 의 API 키가 있을 때만 켜집니다. 하나만 넣어도 동작합니다.
 AI 별로 provider·모델·키를 바꾸려면 `<이름>_PROVIDER` / `<이름>_MODEL` / `<이름>_API_KEY` 환경변수를 넣으세요.
 (예: `PICKLE_PROVIDER=openai`, `PICKLE_MODEL=gpt-4.1-mini`)
+한글 이름(`클릭봇`)은 환경변수 이름을 쓸 수 없어 `CLICKBOT_PROVIDER` / `CLICKBOT_MODEL` / `CLICKBOT_API_KEY` 를 씁니다
+(`PERSONAS` 의 `providerVar` · `modelVar` · `apiKeyVar` 지정).
 
 위 모델 기본값은 예시입니다. 쓰려는 provider 에서 쓸 수 있는 모델 이름으로 바꾸면 됩니다.
 
