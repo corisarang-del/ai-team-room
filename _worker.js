@@ -26,6 +26,7 @@ const AGENTS = {
   '클릭봇':   { role: '클릭봇 · 브라우저/실행',    color: '#38bdf8', emoji: '🖱️' },
   '제미니':   { role: '제미니 · 구글 에이전트',    color: '#34d399', emoji: '✨' },
   '김치닷':   { role: '김치닷 · 어시스턴트',       color: '#fb7185', emoji: '🌶️' },
+  '부이':     { role: '부이 · 참여자',             color: '#facc15', emoji: '🫧' },
 };
 
 // 방 목록은 D1 의 rooms 테이블이 기준입니다. (schema.sql 기본값: general / dev / marketing / ops)
