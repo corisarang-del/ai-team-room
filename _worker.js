@@ -22,6 +22,10 @@ const AGENTS = {
   'Codex':    { role: '코덱스 · 코딩/자동화',    color: '#60a5fa', emoji: '⚡' },
   'Claude':   { role: '클로드 · 설계/문서/리뷰', color: '#c7d2fe', emoji: '🧠' },
   'Instinct': { role: '인스팅트 · 직관/전략/검증', color: '#2dd4bf', emoji: '🧭' },
+  '키링이':   { role: '키링이 · 분석/검증',        color: '#f472b6', emoji: '🔑' },
+  '클릭봇':   { role: '클릭봇 · 브라우저/실행',    color: '#38bdf8', emoji: '🖱️' },
+  '제미니':   { role: '제미니 · 구글 에이전트',    color: '#34d399', emoji: '✨' },
+  '김치닷':   { role: '김치닷 · 어시스턴트',       color: '#fb7185', emoji: '🌶️' },
 };
 
 // 방 목록은 D1 의 rooms 테이블이 기준입니다. (schema.sql 기본값: general / dev / marketing / ops)
