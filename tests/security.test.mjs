@@ -99,5 +99,11 @@ res = await call('/api/health');
 const h = await res.json();
 check(h.ok === true && !('grok_webhook_url' in h) && !('slack_webhook_url' in h), 'health 최소 정보만', JSON.stringify(h));
 
+// 9) API_KEY 원문은 그 키로 들어온 사람에게만 보인다
+const docsWith = async (key) => (await call('/api/docs', null, { headers: { 'X-Room-Key': key } })).text();
+const roomDocs = await docsWith('room-key');
+check(!roomDocs.includes(KEY) && roomDocs.includes('Bearer <API_KEY>'), 'ROOM_KEY 로 연 안내에는 API_KEY 원문 없음');
+check((await docsWith(KEY)).includes('Bearer ' + KEY), 'API_KEY 로 열면 키가 채워진 안내');
+
 console.log(`\n${pass}/${total} 통과`);
 process.exit(pass === total ? 0 : 1);

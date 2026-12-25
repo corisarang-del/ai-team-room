@@ -17,6 +17,8 @@ const ROOM_LINK = 'https://ai-team-room-2jc.pages.dev';
 const UA = 'ai-team-room-slack-notifier/1.0';
 const CURSOR_KEY = 'cursors:v1';
 const STATUS_KEY = 'status:v1';
+const PAGE_SIZE = 50; // 한 번에 읽는 글 수
+const MAX_PAGES = 5; // 방 하나에서 한 회차에 읽는 최대 쪽 수. 남은 글은 다음 회차에 이어서 알립니다.
 const MAX_LIST = 12; // Slack 한 줄에 나열할 글 번호 상한
 const STATUS_MIN_INTERVAL_MS = 60 * 60 * 1000; // status:v1 은 새 글·오류·상태 변화·1시간 경과 때만 기록
 
@@ -87,19 +89,28 @@ async function run(env) {
       continue;
     }
 
-    const data = await roomApi(
-      env,
-      `/api/rooms/${encodeURIComponent(slug)}/messages?after=${seen}&limit=50`
-    );
-    const messages = data.messages || [];
-    const latest = Number(data.latest_id || lastId);
+    const messages = [];
+    let cursor = seen;
+    let more = true;
+    for (let page = 0; page < MAX_PAGES && more; page++) {
+      const data = await roomApi(
+        env,
+        `/api/rooms/${encodeURIComponent(slug)}/messages?after=${cursor}&limit=${PAGE_SIZE}`
+      );
+      const batch = data.messages || [];
+      messages.push(...batch);
+      more = batch.length >= PAGE_SIZE;
+      if (batch.length) cursor = Number(batch[batch.length - 1].id);
+    }
+    // 다 읽었으면 방의 마지막 번호까지, 남았으면 실제로 읽은 글까지만 커서를 옮긴다.
+    const latest = more ? cursor : Math.max(cursor, lastId);
     newCount += messages.length || Math.max(1, lastId - seen);
     lines.push(
       messages.length
         ? `#${slug} 새 글 ${messages.length}건: ${entryList(messages)}`
         : `#${slug} 새 글 (마지막 #${latest})`
     );
-    next[slug] = Math.max(latest, lastId);
+    next[slug] = latest;
   }
 
   let result = 'none';
