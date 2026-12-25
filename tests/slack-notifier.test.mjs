@@ -57,8 +57,8 @@ function mockFetch() {
     if (m) {
       const slug = decodeURIComponent(m[1]);
       const after = Number(m[2]);
-      const msgs = (rooms[slug]?.messages || []).filter((x) => x.id > after);
-      return Response.json({ ok: true, messages: msgs, latest_id: rooms[slug]?.last_id || 0 });
+      const msgs = (rooms[slug]?.messages || []).filter((x) => x.id > after).slice(0, 50);
+      return Response.json({ ok: true, messages: msgs, latest_id: msgs.at(-1)?.id || 0 });
     }
     return new Response('not found', { status: 404 });
   };
@@ -227,6 +227,27 @@ await env.STATE.put('status:v1', JSON.stringify({ last_run_at: new Date().toISOS
 env._writes.length = 0;
 out = await run(env);
 check(env._writes.sort().join(',') === 'cursors:v1,status:v1' && out.kvWrites === 2, '새 글 회차: 커서+status', `writes=${env._writes.join(',')}`);
+
+// ---- 13) 5분 안에 글이 50개를 넘어도 빠뜨리지 않는다 ----
+function flood(count) {
+  reset();
+  for (let i = 1; i <= count; i++) rooms.general.messages.push({ id: 274 + i, sender: 'Pickle', content: 'x' });
+  rooms.general.last_id = 274 + count;
+}
+flood(120);
+env = makeEnv();
+await env.STATE.put('cursors:v1', JSON.stringify({ general: 274, dev: 0 }));
+out = await run(env);
+check(out.newCount === 120 && slackCalls[0].text.includes('새 글 120건'), '글 120개: 모두 집계', JSON.stringify(out));
+check(JSON.parse(await env.STATE.get('cursors:v1')).general === 394, '글 120개: 커서는 마지막 글');
+
+flood(300);
+env = makeEnv();
+await env.STATE.put('cursors:v1', JSON.stringify({ general: 274, dev: 0 }));
+const firstRun = await run(env);
+check(JSON.parse(await env.STATE.get('cursors:v1')).general === 524, '글 300개: 읽은 250개까지만 커서 이동');
+const secondRun = await run(env);
+check(firstRun.newCount + secondRun.newCount === 300, '글 300개: 남은 글은 다음 회차에 알림', `${firstRun.newCount}+${secondRun.newCount}`);
 
 console.log(`\n${pass}/${total} 통과`);
 process.exit(pass === total ? 0 : 1);

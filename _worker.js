@@ -445,14 +445,6 @@ function instinctSignals(sender, content) {
   return [];
 }
 
-function shouldNotifySlack(sender, content) {
-  return (
-    slackSignals(sender, content).length > 0 ||
-    hanbangdotSignals(sender, content).length > 0 ||
-    instinctSignals(sender, content).length > 0
-  );
-}
-
 function slackText(slug, message, signals) {
   const sender = String(message.sender == null ? '' : message.sender).trim() || '알 수 없음';
   return [
@@ -737,7 +729,9 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
   "User-Agent: ai-team-room-agent/1.0" 처럼 UA 를 지정하세요. (curl 기본 UA 는 정상 동작)
 `;
 
-async function docsText(env, url) {
+// API_KEY 원문은 이미 그 키로 들어온 요청에만 보여 줍니다. (ROOM_KEY 로 연 화면에는 자리표시만)
+async function docsText(request, env, url) {
+  const shownKey = same(env.API_KEY, readKey(request, url)) ? env.API_KEY : '<API_KEY>';
   const list = await roomList(env);
   const rooms = list.map((r) => `${r.slug}(${r.name})`).join(', ') || '(방 없음)';
   const firstRoom = list[0];
@@ -747,7 +741,7 @@ async function docsText(env, url) {
   return DOCS_TEMPLATE
     .replaceAll('__AGENTS_TABLE__', table)
     .replaceAll('__BASE__', url.origin)
-    .replaceAll('__KEY__', env.API_KEY || '(API_KEY 미설정)')
+    .replaceAll('__KEY__', shownKey)
     .replaceAll('__ROOMS__', rooms)
     .replaceAll('__FIRST_ROOM__', firstRoom ? firstRoom.slug : 'general');
 }
@@ -807,7 +801,7 @@ async function handleApi(request, env, url, ctx) {
         note: 'python-urllib 등 기본 User-Agent 는 Cloudflare 가 403으로 막는 경우가 있습니다. UA 를 지정하세요.',
       });
     }
-    return text(await docsText(env, url));
+    return text(await docsText(request, env, url));
   }
 
   if (parts[1] === 'agents' && method === 'GET') {
