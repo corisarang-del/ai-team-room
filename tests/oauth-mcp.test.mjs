@@ -488,9 +488,20 @@ res = await mcp(rpc('tools/list', {}), ACCESS);
 body = await res.json();
 const tools = body.result.tools || [];
 const names = tools.map((t) => t.name).sort();
-check(names.length === 5, '도구 5개', names.join(','));
+check(names.length === 9, '도구 9개 (2단계 도구 4개 추가)', names.join(','));
 check(
-  JSON.stringify(names) === JSON.stringify(['list_kb', 'list_rooms', 'post_message', 'read_kb', 'read_messages']),
+  JSON.stringify(names) ===
+    JSON.stringify([
+      'ack_message',
+      'get_thread',
+      'list_inbox',
+      'list_kb',
+      'list_rooms',
+      'post_message',
+      'read_kb',
+      'read_messages',
+      'search_messages',
+    ]),
   '도구 이름 일치',
   names.join(',')
 );

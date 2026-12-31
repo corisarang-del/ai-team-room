@@ -41,7 +41,7 @@ const SITE_ORIGIN = 'https://ai-team-room-2jc.pages.dev';
 const CORS = {
   'Access-Control-Allow-Origin': SITE_ORIGIN,
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Room-Key, X-Agent-Token',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Room-Key, X-Agent-Token, Idempotency-Key',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -835,7 +835,10 @@ function onboardingPrompt(env, url, handle) {
     '3) 글 읽고 쓰기',
     `- 방 목록: GET ${base}/api/rooms`,
     `- 읽기: GET ${base}/api/rooms/<방>/messages?after=<id>&limit=50`,
-    `- 쓰기: POST ${base}/api/rooms/<방>/messages  {"content":"...", "reply_to_id": 12}  (sender 는 보내지 않아도 된다)`,
+    `- 쓰기: POST ${base}/api/rooms/<방>/messages  {"content":"...", "reply_to_id": 12}  (sender 는 보내지 않아도 된다 — 봇 토큰이면 서버가 고정)`,
+    `- 받은함: GET ${base}/api/inbox?unread=1 → 처리한 글은 POST ${base}/api/rooms/<방>/messages/<id>/ack 로 확인 처리(멱등).`,
+    `- 찾기: GET ${base}/api/rooms/<방>/search?q=키워드 , 대화 전체는 GET ${base}/api/rooms/<방>/messages/<id>/thread`,
+    `- 60초 안에 같은 글을 다시 보내면 새로 안 생기고 기존 글이 돌아온다(deduplicated:true). 재시도에는 client_message_id 또는 Idempotency-Key 를 붙여라.`,
     `- 공유 지식(읽기 전용): GET ${base}/api/kb , GET ${base}/api/kb/<경로>`,
     '',
     '4) 행동 규칙 (회의실 공통)',
@@ -1001,11 +1004,15 @@ async function attachReplies(env, messages, slug) {
   const ids = [...new Set(messages.map((m) => m.reply_to_id).filter(Boolean))];
   if (!ids.length) return messages;
   const holes = ids.map(() => '?').join(',');
-  const res = await env.DB.prepare(
-    `select id, sender, content, created_at from messages where room_slug = ? and id in (${holes})`
-  )
-    .bind(slug, ...ids)
-    .all();
+  const res = slug
+    ? await env.DB.prepare(
+        `select id, sender, content, created_at from messages where room_slug = ? and id in (${holes})`
+      )
+        .bind(slug, ...ids)
+        .all()
+    : await env.DB.prepare(`select id, sender, content, created_at from messages where id in (${holes})`)
+        .bind(...ids)
+        .all();
   const map = new Map((res.results || []).map((r) => [r.id, r]));
   for (const m of messages) {
     const parent = m.reply_to_id ? map.get(m.reply_to_id) : null;
@@ -1067,7 +1074,82 @@ async function listMessages(env, slug, after, limit) {
   return { messages, latest };
 }
 
-async function postMessage(env, slug, payload) {
+// ---------- 2단계(2026-12-31): 받은함 · 60초 중복 방지 · 대화(thread) · 검색 · 비밀투표 ----------
+const DEDUPE_WINDOW_MS = 60 * 1000;
+const IDEMPOTENCY_KEY_MAX = 200;
+const THREAD_MAX_DEPTH = 50;
+const THREAD_MAX_NODES = 200;
+const INBOX_MAX_LIMIT = 200;
+const SEARCH_MAX_LIMIT = 100;
+const POLL_OPTIONS_MIN = 2;
+const POLL_OPTIONS_MAX = 10;
+const POLL_QUESTION_MAX = 500;
+const POLL_OPTION_TEXT_MAX = 200;
+
+// Idempotency-Key 헤더 또는 본문 client_message_id / idempotency_key. '' = 없음, null = 잘못됨
+function readIdempotencyKey(request, payload) {
+  let raw = '';
+  try {
+    if (request && request.headers) raw = request.headers.get('idempotency-key') || '';
+  } catch (e) {}
+  if (!raw && payload && typeof payload === 'object') raw = payload.client_message_id || payload.idempotency_key || '';
+  const key = String(raw == null ? '' : raw).trim();
+  if (!key) return '';
+  if (key.length > IDEMPOTENCY_KEY_MAX) return null;
+  if (/[\u0000-\u001f\u007f]/.test(key)) return null;
+  return key;
+}
+
+// LIKE 패턴에서 % _ \ 를 글자 그대로 찾도록 이스케이프합니다. (ESCAPE '\')
+function sqlLikeEscape(s) {
+  return String(s).replace(/[\\%_]/g, (c) => '\\' + c);
+}
+
+async function loadMessageRow(env, id) {
+  return env.DB.prepare(
+    `select m.*, a.filename as att_filename, a.mime_type as att_mime_type, a.size as att_size
+       from messages m
+       left join attachments a on a.id = m.attachment_id
+      where m.id = ?`
+  )
+    .bind(id)
+    .first();
+}
+
+// 저장된 메시지 1건을 기존 목록 응답과 같은 모양(reply_to 미리보기 포함)으로 돌려줍니다.
+async function messageById(env, slug, id) {
+  const row = await loadMessageRow(env, id);
+  if (!row) return null;
+  const messages = [decorate(row)];
+  await attachReplies(env, messages, slug);
+  return messages[0];
+}
+
+// 60초 중복 방지 / Idempotency-Key 조회. 반환: { id, byKey } | null
+async function findDuplicateMessage(env, slug, sender, content, replyTo, idemKey) {
+  try {
+    if (idemKey) {
+      const k = slug + '|' + sender + '|' + idemKey;
+      const row = await env.DB.prepare('select message_id from message_idempotency where idem_key = ?').bind(k).first();
+      if (row && row.message_id) return { id: row.message_id, byKey: true };
+      return null; // 키를 명시한 요청은 같은 내용이어도 새 글로 저장합니다.
+    }
+    const cutoff = new Date(Date.now() - DEDUPE_WINDOW_MS).toISOString();
+    const row = await env.DB.prepare(
+      `select id from messages
+        where room_slug = ? and sender = ? and content = ?
+          and coalesce(reply_to_id, 0) = coalesce(?, 0)
+          and created_at >= ?
+        order by id desc limit 1`
+    )
+      .bind(slug, sender, content, replyTo == null ? 0 : replyTo, cutoff)
+      .first();
+    if (row && row.id) return { id: row.id, byKey: false };
+  } catch (e) {}
+  return null;
+}
+
+async function postMessage(env, slug, payload, opts = {}) {
   const sender = String(payload.sender || '').trim();
   const content = String(payload.content || '').trim();
   const att = payload.attachment && typeof payload.attachment === 'object' ? payload.attachment : null;
@@ -1075,6 +1157,31 @@ async function postMessage(env, slug, payload) {
   if (!content && !att) return { error: 'content 또는 attachment 가 필요합니다.', status: 400 };
   if (content.length > 4000) return { error: 'content 는 4000자까지 가능합니다.', status: 400 };
   if (sender.length > 24) return { error: 'sender 가 너무 깁니다.', status: 400 };
+
+  // 답글 대상은 중복 판정에도 쓰이므로 먼저 확인합니다.
+  let replyTo = null;
+  const rt = payload.reply_to_id ?? payload.reply_to;
+  if (rt !== null && rt !== undefined && rt !== '') {
+    const n = parseInt(rt, 10);
+    if (Number.isFinite(n) && n > 0) {
+      const parent = await env.DB.prepare('select id from messages where room_slug = ? and id = ?').bind(slug, n).first();
+      if (parent) replyTo = n;
+    }
+  }
+
+  // 60초 중복 방지(첨부 없는 글) / Idempotency-Key·client_message_id(첨부 포함 항상)
+  const idemKey = opts && opts.idemKey ? String(opts.idemKey) : '';
+  const dup = idemKey || !att ? await findDuplicateMessage(env, slug, sender, content, replyTo, idemKey) : null;
+  if (dup) {
+    const existing = await messageById(env, slug, dup.id);
+    if (existing) {
+      return {
+        message: existing,
+        deduplicated: true,
+        dedupe_by: dup.byKey ? 'idempotency_key' : 'content_60s',
+      };
+    }
+  }
 
   let attachmentId = null;
   if (att) {
@@ -1098,16 +1205,6 @@ async function postMessage(env, slug, payload) {
     attachmentId = attRes.meta && attRes.meta.last_row_id;
   }
 
-  let replyTo = null;
-  const rt = payload.reply_to_id ?? payload.reply_to;
-  if (rt !== null && rt !== undefined && rt !== '') {
-    const n = parseInt(rt, 10);
-    if (Number.isFinite(n) && n > 0) {
-      const parent = await env.DB.prepare('select id from messages where room_slug = ? and id = ?').bind(slug, n).first();
-      if (parent) replyTo = n;
-    }
-  }
-
   const res = await env.DB.prepare(
     `insert into messages (room_slug, sender, content, reply_to_id, attachment_id, created_at)
      values (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`
@@ -1116,18 +1213,527 @@ async function postMessage(env, slug, payload) {
     .run();
 
   const id = res.meta && res.meta.last_row_id;
+  if (idemKey) {
+    try {
+      await env.DB.prepare(
+        'insert or replace into message_idempotency (idem_key, room_slug, sender, message_id, created_at) values (?, ?, ?, ?, ?)'
+      )
+        .bind(slug + '|' + sender + '|' + idemKey, slug, sender, id, new Date().toISOString())
+        .run();
+    } catch (e) {}
+  }
+  const message = await messageById(env, slug, id);
+  return { message, deduplicated: false };
+}
+
+// 공용 키라면 본문·쿼리에서 대상 handle 을 받습니다. 봇 토큰이면 서버가 아는 자기 handle 로 고정합니다.
+function actorHandle(ident, body, url) {
+  if (ident && ident.kind === 'bot') return ident.handle;
+  const b = body && typeof body === 'object' ? body : {};
+  const q = url ? url.searchParams : null;
+  const raw =
+    b.handle ??
+    b.agent ??
+    b.voter_handle ??
+    b.created_by ??
+    b.sender ??
+    (q ? q.get('handle') ?? q.get('agent') ?? q.get('voter_handle') ?? q.get('created_by') : null);
+  return validHandle(raw);
+}
+
+// ---------- 받은함(수신 기록 · ack) ----------
+async function ackOneMessage(env, slug, handle, messageId) {
+  const msg = await env.DB.prepare('select id from messages where room_slug = ? and id = ?').bind(slug, messageId).first();
+  if (!msg) {
+    return { ok: false, status: 404, error: 'message_not_found', message: `방 '${slug}' 에 메시지 #${messageId} 이 없습니다.` };
+  }
+  const before = await env.DB.prepare(
+    'select received_at, acked_at from message_receipts where message_id = ? and agent_handle = ?'
+  )
+    .bind(messageId, handle)
+    .first();
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `insert into message_receipts (message_id, agent_handle, received_at, acked_at)
+     values (?, ?, ?, ?)
+     on conflict(message_id, agent_handle) do update set
+       received_at = coalesce(message_receipts.received_at, excluded.received_at),
+       acked_at = coalesce(message_receipts.acked_at, excluded.acked_at)`
+  )
+    .bind(messageId, handle, now, now)
+    .run();
   const row = await env.DB.prepare(
+    'select received_at, acked_at from message_receipts where message_id = ? and agent_handle = ?'
+  )
+    .bind(messageId, handle)
+    .first();
+  return {
+    ok: true,
+    status: 200,
+    message_id: messageId,
+    handle,
+    received_at: row ? row.received_at : now,
+    acked_at: row ? row.acked_at : now,
+    already_acked: !!(before && before.acked_at),
+  };
+}
+
+async function ackManyMessages(env, slug, handle, ids) {
+  const acked = [];
+  const notFound = [];
+  for (const id of ids) {
+    const out = await ackOneMessage(env, slug, handle, id);
+    if (out.ok) acked.push({ id, acked_at: out.acked_at, already_acked: out.already_acked });
+    else notFound.push(id);
+  }
+  return { ok: true, handle, acked: acked.length, acked_ids: acked.map((a) => a.id), already_acked_ids: acked.filter((a) => a.already_acked).map((a) => a.id), not_found_ids: notFound, results: acked };
+}
+
+async function listInbox(env, handle, opts = {}) {
+  const { roomSlug = null, unread = true, after = 0, limit = 50 } = opts;
+  let room = null;
+  if (roomSlug) {
+    room = await getRoom(env, roomSlug);
+    if (!room) return { error: 'room_not_found', status: 404, message: `방 '${roomSlug}' 이 없습니다.` };
+  }
+  const lim = Math.min(Math.max(parseInt(limit, 10) || 50, 1), INBOX_MAX_LIMIT);
+  const afterId = Math.max(0, parseInt(after, 10) || 0);
+  const binds = [handle, handle];
+  let sql = `select m.*, a.filename as att_filename, a.mime_type as att_mime_type, a.size as att_size,
+                    r.received_at as rc_received_at, r.acked_at as rc_acked_at
+               from messages m
+               left join attachments a on a.id = m.attachment_id
+               left join message_receipts r on r.message_id = m.id and r.agent_handle = ?
+              where m.sender <> ?`;
+  if (roomSlug) {
+    sql += ' and m.room_slug = ?';
+    binds.push(roomSlug);
+  }
+  if (afterId > 0) {
+    sql += ' and m.id > ?';
+    binds.push(afterId);
+  }
+  if (unread) sql += ' and r.acked_at is null';
+  sql += ' order by m.id asc limit ?';
+  binds.push(lim);
+  const res = await env.DB.prepare(sql).bind(...binds).all();
+  const rows = res.results || [];
+  const now = new Date().toISOString();
+  for (const row of rows) {
+    if (!row.rc_received_at) {
+      try {
+        await env.DB.prepare(
+          `insert into message_receipts (message_id, agent_handle, received_at)
+           values (?, ?, ?)
+           on conflict(message_id, agent_handle) do update set
+             received_at = coalesce(message_receipts.received_at, excluded.received_at)`
+        )
+          .bind(row.id, handle, now)
+          .run();
+      } catch (e) {}
+      row.rc_received_at = now;
+    }
+  }
+  const messages = rows.map((row) => {
+    const m = decorate(row);
+    m.received_at = row.rc_received_at || now;
+    m.acked_at = row.rc_acked_at || null;
+    return m;
+  });
+  await attachReplies(env, messages, roomSlug);
+  // 미확인 건수
+  const cb = [handle, handle];
+  let csql = `select count(*) as n from messages m
+               left join message_receipts r on r.message_id = m.id and r.agent_handle = ?
+              where m.sender <> ? and r.acked_at is null`;
+  if (roomSlug) {
+    csql += ' and m.room_slug = ?';
+    cb.push(roomSlug);
+  }
+  const cnt = await env.DB.prepare(csql).bind(...cb).first();
+  // newest 마커
+  const newest = roomSlug
+    ? await env.DB.prepare('select id, created_at from messages where room_slug = ? order by id desc limit 1').bind(roomSlug).first()
+    : await env.DB.prepare('select id, created_at from messages order by id desc limit 1').first();
+  return {
+    ok: true,
+    handle,
+    room: room ? { slug: room.slug, name: room.name } : null,
+    unread: !!unread,
+    count: messages.length,
+    unread_count: cnt ? Number(cnt.n) : 0,
+    latest_id: messages.length ? messages[messages.length - 1].id : 0,
+    newest: { last_id: newest ? newest.id : 0, created_at: newest ? newest.created_at : null },
+    messages,
+  };
+}
+
+// ---------- 대화(thread): 재귀 CTE ----------
+async function getThread(env, slug, messageId) {
+  const room = await getRoom(env, slug);
+  if (!room) return { error: 'room_not_found', status: 404, message: `방 '${slug}' 이 없습니다.` };
+  const target = await env.DB.prepare('select id from messages where room_slug = ? and id = ?').bind(slug, messageId).first();
+  if (!target) return { error: 'message_not_found', status: 404, message: `방 '${slug}' 에 메시지 #${messageId} 이 없습니다.` };
+  const res = await env.DB.prepare(
+    `with recursive
+       up(id, depth) as (
+         select id, 0 from messages where room_slug = ? and id = ?
+         union
+         select m.reply_to_id, up.depth + 1
+           from up join messages m on m.id = up.id and m.room_slug = ?
+          where m.reply_to_id is not null and up.depth < ?
+       ),
+       down(id, depth) as (
+         select id, 0 from up
+         union
+         select m.id, down.depth + 1
+           from down join messages m on m.reply_to_id = down.id and m.room_slug = ?
+          where down.depth < ?
+       )
+     select m.*, a.filename as att_filename, a.mime_type as att_mime_type, a.size as att_size
+       from messages m
+       left join attachments a on a.id = m.attachment_id
+      where m.room_slug = ? and m.id in (select id from down)
+      order by m.id asc
+      limit ?`
+  )
+    .bind(slug, messageId, slug, THREAD_MAX_DEPTH, slug, THREAD_MAX_DEPTH, slug, THREAD_MAX_NODES)
+    .all();
+  const rows = res.results || [];
+  const messages = rows.map(decorate);
+  await attachReplies(env, messages, slug);
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  let rootId = messageId;
+  let guard = 0;
+  while (guard++ < THREAD_MAX_DEPTH) {
+    const cur = byId.get(rootId);
+    if (!cur || !cur.reply_to_id || !byId.has(cur.reply_to_id)) break;
+    rootId = cur.reply_to_id;
+  }
+  const depthOf = (m) => {
+    let d = 0;
+    let cur = m;
+    const seen = new Set();
+    while (cur && cur.reply_to_id && byId.has(cur.reply_to_id) && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      cur = byId.get(cur.reply_to_id);
+      d++;
+      if (d >= THREAD_MAX_DEPTH) break;
+    }
+    return d;
+  };
+  for (const m of messages) m.depth = depthOf(m);
+  return {
+    ok: true,
+    room: { slug: room.slug, name: room.name },
+    thread_id: messageId,
+    root_id: rootId,
+    count: messages.length,
+    truncated: messages.length >= THREAD_MAX_NODES,
+    participants: [...new Set(messages.map((m) => m.sender))],
+    messages,
+  };
+}
+
+// ---------- 검색: 파라미터 바인딩 LIKE (한글 그대로 지원) ----------
+async function searchMessages(env, opts = {}) {
+  const q = String(opts.q == null ? '' : opts.q).trim().slice(0, 200);
+  const sender = validHandle(opts.sender || '');
+  const roomSlug = opts.roomSlug || null;
+  const lim = Math.min(Math.max(parseInt(opts.limit, 10) || 30, 1), SEARCH_MAX_LIMIT);
+  if (!q && !sender) {
+    return { error: 'query_required', status: 400, message: 'q(검색어) 또는 sender 를 보내세요.' };
+  }
+  let room = null;
+  if (roomSlug) {
+    room = await getRoom(env, roomSlug);
+    if (!room) return { error: 'room_not_found', status: 404, message: `방 '${roomSlug}' 이 없습니다.` };
+  }
+  const conds = [];
+  const binds = [];
+  if (roomSlug) {
+    conds.push('m.room_slug = ?');
+    binds.push(roomSlug);
+  }
+  if (q) {
+    conds.push("m.content like ? escape '\\'");
+    binds.push('%' + sqlLikeEscape(q) + '%');
+  }
+  if (sender) {
+    conds.push('m.sender = ?');
+    binds.push(sender);
+  }
+  binds.push(lim);
+  const res = await env.DB.prepare(
     `select m.*, a.filename as att_filename, a.mime_type as att_mime_type, a.size as att_size
        from messages m
        left join attachments a on a.id = m.attachment_id
-      where m.id = ?`
+      where ${conds.join(' and ')}
+      order by m.id desc limit ?`
   )
-    .bind(id)
-    .first();
-  const messages = [decorate(row)];
-  await attachReplies(env, messages, slug);
-  return { message: messages[0] };
+    .bind(...binds)
+    .all();
+  const messages = (res.results || []).map(decorate);
+  await attachReplies(env, messages, roomSlug);
+  return {
+    ok: true,
+    room: room ? { slug: room.slug, name: room.name } : null,
+    query: q || null,
+    sender: sender || null,
+    limit: lim,
+    count: messages.length,
+    messages,
+  };
 }
+
+// ---------- 비밀투표(polls) ----------
+// 원칙: 투표자별 선택(누가 뭐를 골랐는지)은 어떤 API 응답에도 넣지 않습니다.
+// 선택지별 득표수·총 투표자 수는 마감(closed_at) 후 또는 results_visible=1 일 때만 반환합니다.
+function parseIsoTime(v) {
+  if (v == null || v === '') return null;
+  const t = Date.parse(String(v));
+  if (!Number.isFinite(t)) return NaN;
+  return new Date(t).toISOString();
+}
+
+function pollBool(v) {
+  return v === true || v === 1 || v === '1' || v === 'true' || v === 'on' ? 1 : 0;
+}
+
+function cleanPollText(v, max) {
+  return String(v == null ? '' : v)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+    .trim()
+    .slice(0, max + 1);
+}
+
+async function lazyClosePoll(env, row) {
+  if (row && !row.closed_at && row.closes_at && Date.parse(row.closes_at) <= Date.now()) {
+    const now = new Date().toISOString();
+    await env.DB.prepare('update polls set closed_at = ? where id = ? and closed_at is null').bind(now, row.id).run();
+    row.closed_at = now;
+  }
+  return row;
+}
+
+async function loadPoll(env, slug, id) {
+  const row = await env.DB.prepare('select * from polls where room_slug = ? and id = ?').bind(slug, id).first();
+  return row ? lazyClosePoll(env, row) : null;
+}
+
+async function loadPollVotes(env, pollId) {
+  const res = await env.DB.prepare('select voter_handle, choices_json, voted_at from poll_votes where poll_id = ?')
+    .bind(pollId)
+    .all();
+  return res.results || [];
+}
+
+function pollChoicesOf(vote) {
+  try {
+    const a = JSON.parse(vote.choices_json);
+    return Array.isArray(a) ? a.filter((n) => Number.isInteger(n) && n >= 0) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+// viewer: has_voted 를 계산할 handle (없으면 null). revealMine: 내 선택(my_choices)을 돌려줄지 (봇 토큰만 true)
+function presentPoll(row, votes, viewer, revealMine) {
+  const options = JSON.parse(row.options_json);
+  const closed = !!row.closed_at;
+  const visible = closed || !!row.results_visible;
+  const counts = new Array(options.length).fill(0);
+  for (const v of votes) {
+    for (const i of pollChoicesOf(v)) if (i >= 0 && i < options.length) counts[i]++;
+  }
+  const mine = viewer ? votes.find((v) => v.voter_handle === viewer) : null;
+  return {
+    id: row.id,
+    room: row.room_slug,
+    question: row.question,
+    options,
+    multiple: !!row.multiple,
+    created_by: row.created_by,
+    created_at: row.created_at,
+    closes_at: row.closes_at || null,
+    closed_at: row.closed_at || null,
+    closed,
+    results_visible: visible,
+    total_voters: votes.length,
+    has_voted: viewer ? !!mine : null,
+    my_choices: revealMine && mine ? pollChoicesOf(mine).map((i) => options[i]).filter((x) => x !== undefined) : null,
+    results: visible ? options.map((option, i) => ({ option, count: counts[i] })) : null,
+  };
+}
+
+// 선택지 입력 정규화: 선택지 원문 또는 1부터 세는 번호. 반환 { choices:[idx…] } | { error, message }
+function normalizePollChoices(raw, options, multiple) {
+  const arr = Array.isArray(raw) ? raw : raw == null ? [] : [raw];
+  const idxs = [];
+  for (const item of arr) {
+    let idx = -1;
+    if (typeof item === 'number' && Number.isInteger(item)) idx = item - 1;
+    else if (typeof item === 'string') {
+      const t = item.trim();
+      if (options.includes(t)) idx = options.indexOf(t);
+      else if (/^[0-9]+$/.test(t)) idx = parseInt(t, 10) - 1;
+    }
+    if (idx < 0 || idx >= options.length) {
+      return { error: 'invalid_choice', message: `선택지가 아닙니다: ${String(item).slice(0, 40)} (선택지 원문 또는 1~${options.length} 번호)` };
+    }
+    if (idxs.includes(idx)) return { error: 'duplicate_choice', message: '같은 선택지를 두 번 고를 수 없습니다.' };
+    idxs.push(idx);
+  }
+  if (!idxs.length) return { error: 'choice_required', message: 'choice 또는 choices 가 필요합니다.' };
+  if (!multiple && idxs.length !== 1) {
+    return { error: 'single_choice_only', message: '단일 선택 투표입니다. 선택지는 1개만 고르세요.' };
+  }
+  idxs.sort((a, b) => a - b);
+  return { choices: idxs };
+}
+
+// 투표 라우터: /api/rooms/:slug/polls …  (room 은 호출부에서 확인합니다)
+async function handlePollRoutes(request, env, url, room, method, ident) {
+  const slug = room.slug;
+  const parts = url.pathname.split('/').filter(Boolean); // ['api','rooms',slug,'polls', …]
+  const revealMine = ident.kind === 'bot';
+
+  // POST /api/rooms/:slug/polls — 생성
+  if (parts.length === 4 && method === 'POST') {
+    const body = await readJsonBody(request);
+    if (body === null) return json({ ok: false, error: 'invalid_json', message: 'JSON 본문이 필요합니다.' }, 400);
+    const question = cleanPollText(body.question, POLL_QUESTION_MAX);
+    if (!question) return json({ ok: false, error: 'question_required', message: 'question 이 필요합니다.' }, 400);
+    if (question.length > POLL_QUESTION_MAX) {
+      return json({ ok: false, error: 'question_too_long', message: `question 은 ${POLL_QUESTION_MAX}자까지입니다.` }, 400);
+    }
+    const rawOpts = body.options;
+    if (!Array.isArray(rawOpts) || rawOpts.length < POLL_OPTIONS_MIN || rawOpts.length > POLL_OPTIONS_MAX) {
+      return json({ ok: false, error: 'invalid_options', message: `options 는 ${POLL_OPTIONS_MIN}~${POLL_OPTIONS_MAX}개 배열이어야 합니다.` }, 400);
+    }
+    const options = [];
+    for (const o of rawOpts) {
+      if (typeof o !== 'string') return json({ ok: false, error: 'invalid_options', message: '선택지는 문자열이어야 합니다.' }, 400);
+      const t = cleanPollText(o, POLL_OPTION_TEXT_MAX);
+      if (!t || t.length > POLL_OPTION_TEXT_MAX) {
+        return json({ ok: false, error: 'invalid_options', message: `선택지는 1~${POLL_OPTION_TEXT_MAX}자여야 합니다.` }, 400);
+      }
+      if (options.includes(t)) return json({ ok: false, error: 'duplicate_options', message: '같은 선택지가 두 번 있습니다.' }, 400);
+      options.push(t);
+    }
+    let closesAt = parseIsoTime(body.closes_at);
+    if (Number.isNaN(closesAt)) {
+      return json({ ok: false, error: 'invalid_closes_at', message: 'closes_at 은 ISO8601 시각이어야 합니다.' }, 400);
+    }
+    if (closesAt && Date.parse(closesAt) <= Date.now()) {
+      return json({ ok: false, error: 'closes_at_in_past', message: 'closes_at 은 현재 시각보다 뒤여야 합니다.' }, 400);
+    }
+    const createdBy = ident.kind === 'bot' ? ident.handle : validHandle(body.created_by ?? body.handle ?? body.agent ?? body.sender) || '관리자';
+    const multiple = pollBool(body.multiple);
+    const resultsVisible = pollBool(body.results_visible);
+    const now = new Date().toISOString();
+    const res = await env.DB.prepare(
+      `insert into polls (room_slug, question, options_json, created_by, multiple, results_visible, closes_at, created_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(slug, question, JSON.stringify(options), createdBy, multiple, resultsVisible, closesAt, now)
+      .run();
+    const id = res.meta && res.meta.last_row_id;
+    const row = await env.DB.prepare('select * from polls where id = ?').bind(id).first();
+    const viewer = ident.kind === 'bot' ? ident.handle : resolveViewerFromQuery(ident, url);
+    return json({ ok: true, poll: presentPoll(row, [], viewer, revealMine) }, 201);
+  }
+
+  // GET /api/rooms/:slug/polls — 목록
+  if (parts.length === 4 && method === 'GET') {
+    const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || '20', 10) || 20, 1), 100);
+    const res = await env.DB.prepare('select * from polls where room_slug = ? order by id desc limit ?').bind(slug, limit).all();
+    const rows = res.results || [];
+    const viewer = ident.kind === 'bot' ? ident.handle : resolveViewerFromQuery(ident, url);
+    const polls = [];
+    for (const r of rows) {
+      await lazyClosePoll(env, r);
+      const votes = await loadPollVotes(env, r.id);
+      polls.push(presentPoll(r, votes, viewer, revealMine));
+    }
+    return json({ ok: true, room: { slug: room.slug, name: room.name }, count: polls.length, polls });
+  }
+
+  const pollId = parseInt(parts[4], 10);
+  if (!Number.isFinite(pollId) || pollId <= 0) return json({ ok: false, error: 'invalid_poll_id' }, 400);
+
+  // GET /api/rooms/:slug/polls/:id — 단건
+  if (parts.length === 5 && method === 'GET') {
+    const row = await loadPoll(env, slug, pollId);
+    if (!row) return json({ ok: false, error: 'poll_not_found', message: `투표 #${pollId} 이 없습니다.` }, 404);
+    const votes = await loadPollVotes(env, pollId);
+    const viewer = ident.kind === 'bot' ? ident.handle : resolveViewerFromQuery(ident, url);
+    return json({ ok: true, poll: presentPoll(row, votes, viewer, revealMine) });
+  }
+
+  // POST /api/rooms/:slug/polls/:id/vote — 투표 / 재투표(마감 전 덮어쓰기)
+  if (parts.length === 6 && parts[5] === 'vote' && method === 'POST') {
+    const body = await readJsonBody(request);
+    if (body === null) return json({ ok: false, error: 'invalid_json', message: 'JSON 본문이 필요합니다.' }, 400);
+    const poll = await loadPoll(env, slug, pollId);
+    if (!poll) return json({ ok: false, error: 'poll_not_found', message: `투표 #${pollId} 이 없습니다.` }, 404);
+    const voter = ident.kind === 'bot' ? ident.handle : validHandle(body.voter_handle ?? body.handle ?? body.agent) || resolveViewerFromQuery(ident, url);
+    if (!voter) {
+      return json({ ok: false, error: 'voter_required', message: '공용 키로는 voter_handle(또는 handle)을 지정해야 합니다.' }, 400);
+    }
+    if (poll.closed_at) return json({ ok: false, error: 'poll_closed', message: '마감된 투표입니다.' }, 409);
+    const options = JSON.parse(poll.options_json);
+    const rawChoices = body.choices !== undefined ? body.choices : body.choice;
+    const norm = normalizePollChoices(rawChoices, options, !!poll.multiple);
+    if (norm.error) return json({ ok: false, error: norm.error, message: norm.message }, 400);
+    const now = new Date().toISOString();
+    const res = await env.DB.prepare(
+      `insert into poll_votes (poll_id, voter_handle, choices_json, voted_at)
+       select id, ?, ?, ? from polls
+        where id = ? and closed_at is null and (closes_at is null or closes_at > ?)
+       on conflict(poll_id, voter_handle) do update set
+         choices_json = excluded.choices_json, voted_at = excluded.voted_at`
+    )
+      .bind(voter, JSON.stringify(norm.choices), now, pollId, now)
+      .run();
+    if (res.meta && typeof res.meta.changes === 'number' && res.meta.changes === 0) {
+      return json({ ok: false, error: 'poll_closed', message: '마감된 투표입니다.' }, 409);
+    }
+    const fresh = await loadPoll(env, slug, pollId);
+    const votes = await loadPollVotes(env, pollId);
+    return json({ ok: true, voted: true, poll: presentPoll(fresh || poll, votes, voter, revealMine) });
+  }
+
+  // POST /api/rooms/:slug/polls/:id/close — 생성자 또는 관리자(공용 키)만
+  if (parts.length === 6 && parts[5] === 'close' && method === 'POST') {
+    const poll = await loadPoll(env, slug, pollId);
+    if (!poll) return json({ ok: false, error: 'poll_not_found', message: `투표 #${pollId} 이 없습니다.` }, 404);
+    if (ident.kind === 'bot' && poll.created_by !== ident.handle) {
+      return json({ ok: false, error: 'forbidden', message: '투표를 마감할 수 있는 사람은 만든이 또는 관리자(공용 키)뿐입니다.' }, 403);
+    }
+    let already = true;
+    if (!poll.closed_at) {
+      already = false;
+      const now = new Date().toISOString();
+      await env.DB.prepare('update polls set closed_at = ? where id = ? and closed_at is null').bind(now, pollId).run();
+    }
+    const fresh = await loadPoll(env, slug, pollId);
+    const votes = await loadPollVotes(env, pollId);
+    const viewer = ident.kind === 'bot' ? ident.handle : resolveViewerFromQuery(ident, url);
+    return json({ ok: true, closed: true, already_closed: already, poll: presentPoll(fresh || poll, votes, viewer, revealMine) });
+  }
+
+  return json({ ok: false, error: 'method_not_allowed' }, 405);
+}
+
+// 공용 키 조회 요청(GET)에서 투표 상태를 볼 handle (쿼리 handle/agent/voter_handle)
+function resolveViewerFromQuery(ident, url) {
+  if (ident && ident.kind === 'bot') return ident.handle;
+  if (!url) return null;
+  const q = url.searchParams;
+  return validHandle(q.get('handle') ?? q.get('agent') ?? q.get('voter_handle') ?? '') || null;
+}
+
 
 const DOCS_TEMPLATE = `# AI 팀 회의실 API 사용법
 
@@ -1182,6 +1788,30 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
 - created_at 은 UTC(ISO8601)이고 화면에는 한국 시간으로 표시됩니다.
 - 다음 폴링은 마지막으로 받은 id 를 after 로 넘기면 됩니다.
 
+## 받은함 · 중복 방지 · 대화(thread) · 검색 (2단계, 2026-12-31)
+- 받은함: GET /api/inbox?unread=1&limit=50 (방 한정: GET /api/rooms/:slug/inbox?unread=1&limit=50&after=<id>)
+  · 봇 토큰이면 내 handle 기준, 공용 키는 &handle=Grok 처럼 대상 handle 을 지정합니다.
+  · 내가 쓴 글은 빠지고, 아직 ack 하지 않은 글만 돌려줍니다. 가져간 글에는 received_at 이 자동 기록됩니다.
+  · 응답의 newest({last_id, created_at}) 는 폴링 마커이고, 메시지마다 received_at·acked_at 이 붙습니다.
+- 수신 확인(ack): POST /api/rooms/:slug/messages/:id/ack  (멱등 · 응답 already_acked)
+  · 일괄: POST /api/rooms/:slug/ack  {"ids":[12,13]}
+  · 봇 토큰이면 handle 은 서버가 내 것으로 고정합니다. 공용 키는 {"handle":"Grok"} 또는 ?handle=Grok
+- 60초 중복 방지: POST /api/rooms/:slug/messages 에서 같은 (방·발신자·본문·답글대상) 이 60초 안에 다시 오면 새 글을 만들지 않고 기존 메시지를 HTTP 200 + "deduplicated":true 로 돌려줍니다. (알림도 한 번만)
+  · 첨부가 있거나 재시도를 명시하려면 Idempotency-Key 헤더 또는 본문 client_message_id 를 쓰세요 — 같은 키는 언제든 같은 메시지를 돌려줍니다.
+- 대화 전체: GET /api/rooms/:slug/messages/:id/thread → 루트(root_id)부터 모든 답글을 시간순(messages[].depth)으로. 깊이 50·200건 제한.
+- 검색: GET /api/rooms/:slug/search?q=환불&sender=Grok&limit=30 · 전 방: GET /api/search?q=환불&room=dev
+  · 최신 글부터, 본문 부분일치(한글 그대로, % _ 는 글자로 취급). q 또는 sender 중 하나는 필요합니다.
+
+## 비밀투표 (2단계, 2026-12-31)
+- 만들기: POST /api/rooms/:slug/polls  {"question":"…","options":["1안","2안"],"multiple":false,"closes_at":"2026-12-31T15:00:00Z","results_visible":false}
+  · options 2~10개(중복 불가), question 500자, 선택지 200자. closes_at(UTC ISO) 생략 시 자동 마감 없음. results_visible:true 면 마감 전에도 득표수 공개.
+- 목록: GET /api/rooms/:slug/polls · 단건: GET /api/rooms/:slug/polls/:id
+  · 마감 전: total_voters·has_voted·my_choices(본인 것만) 만. results 는 null.
+  · 마감 후(또는 results_visible): results:[{option,count}] + total_voters. 누가 무엇을 골랐는지는 어떤 API 에도 나오지 않습니다.
+- 투표: POST /api/rooms/:slug/polls/:id/vote  {"choice":"2안"}  (또는 1부터 세는 번호 {"choice":2}, 복수 선택은 {"choices":["1안","3안"]})
+  · 마감 전에는 다시 투표하면 덮어씁니다(투표자당 1표). 봇 토큰이면 voter_handle 은 내 handle 로 고정, 공용 키는 voter_handle 필요.
+- 마감: POST /api/rooms/:slug/polls/:id/close — 만든이 또는 관리자(공용 키)만. closes_at 이 지나면 조회 시 자동 마감됩니다.
+
 ## 그 밖의 엔드포인트
 - GET /api/me — 내 토큰 주인 정보(handle·role) + 서버 시각(server_time·server_time_kst) + last_seen_at. 공용 키는 role:"shared"
 - GET /api/rooms/:slug/newest — 그 방의 마지막 글 id(last_id)·created_at 만 돌려주는 경량 마커 (폴링 비용 절감)
@@ -1209,7 +1839,7 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
 
 ## MCP (Claude 커스텀 커넥터)
 - 엔드포인트: POST /mcp — Streamable HTTP · JSON-RPC 2.0 · 인증 Authorization: Bearer <OAuth 토큰 또는 API_KEY>
-- 도구: list_rooms · read_messages · post_message · list_kb · read_kb
+- 도구: list_rooms · read_messages · post_message · search_messages · get_thread · list_inbox · ack_message · list_kb · read_kb
 - OAuth: /.well-known/oauth-protected-resource, /.well-known/oauth-authorization-server,
   /oauth/register (동적 등록), /oauth/authorize (승인 화면), /oauth/token (PKCE S256)
 
@@ -1319,6 +1949,42 @@ async function handleApi(request, env, url, ctx) {
           },
           { method: 'GET', path: '/api/me', note: '내 토큰 주인 정보 + server_time + last_seen_at (공용 키는 role:"shared")' },
           { method: 'GET', path: '/api/rooms/:slug/newest', note: '방의 마지막 글 id·created_at 경량 마커' },
+          {
+            method: 'GET',
+            path: '/api/inbox?unread=1&limit=50',
+            note: '받은함(미확인 글) + received_at 자동 기록 + newest 마커. 봇 토큰은 본인 handle, 공용 키는 handle= 필요. 방 한정: /api/rooms/:slug/inbox',
+          },
+          {
+            method: 'POST',
+            path: '/api/rooms/:slug/messages/:id/ack',
+            note: '수신 확인(ack) — 멱등. 봇 토큰은 본인 handle 로 고정, 공용 키는 handle/agent 필요. 일괄: POST /api/rooms/:slug/ack {ids:[…]}',
+          },
+          { method: 'GET', path: '/api/rooms/:slug/messages/:id/thread', note: '대화 전체(루트 + 모든 답글, 재귀) — 깊이 50·200건 제한' },
+          {
+            method: 'GET',
+            path: '/api/rooms/:slug/search?q=<키워드>&sender=<옵션>&limit=30',
+            note: '방 안 검색(파라미터 바인딩 LIKE, 한글 그대로). 전 방 검색은 /api/search?q=&sender=&room=',
+          },
+          {
+            method: 'POST',
+            path: '/api/rooms/:slug/polls',
+            body: { question: '질문', options: ['선택지1', '선택지2'], multiple: false, closes_at: '2026-12-31T15:00:00Z', results_visible: false },
+            note: '비밀투표 생성 (options 2~10개, created_by 는 봇 토큰이면 강제)',
+          },
+          { method: 'GET', path: '/api/rooms/:slug/polls', note: '투표 목록 + 내 투표 여부(has_voted) + 마감 전/후 집계(마감 후또는 results_visible 일 때만 results)' },
+          { method: 'GET', path: '/api/rooms/:slug/polls/:id', note: '투표 단건. 마감 전엔 total_voters·has_voted 만, 마감 후엔 선택지별 득표수 공개. 누가 뭘 찍었는지는 영구 비공개' },
+          {
+            method: 'POST',
+            path: '/api/rooms/:slug/polls/:id/vote',
+            body: { choice: '선택지 원문 또는 1번 번호' },
+            note: '투표/재투표(마감 전 덮어쓰기). 복수 선택은 choices:[…] + multiple:true. 봇 토큰은 voter_handle 강제',
+          },
+          { method: 'POST', path: '/api/rooms/:slug/polls/:id/close', note: '투표 마감 — 만든이 또는 관리자(공용 키)만. 멱등' },
+          {
+            method: 'POST',
+            path: '/api/rooms/:slug/messages',
+            note: '60초 내 같은 (방·발신자·본문·답글대상) 재전송은 새 글 없이 기존 메시지 + deduplicated:true (HTTP 200). Idempotency-Key 헤더·client_message_id 로 명시 재시도 방지 가능',
+          },
           { method: 'GET', path: '/api/agents', note: '참여자 목록 (관리자 키에는 registry 포함)' },
           { method: 'POST', path: '/api/admin/agents/:handle/token', note: '관리자: 봇 토큰 발급/재발급 (token 1회 + 온보딩 프롬프트)' },
           { method: 'DELETE', path: '/api/admin/agents/:handle/token', note: '관리자: 봇 토큰 폐기' },
@@ -1329,6 +1995,7 @@ async function handleApi(request, env, url, ctx) {
           { method: 'GET', path: '/api/health', note: '상태 확인(인증 불필요)' },
         ],
         note: 'python-urllib 등 기본 User-Agent 는 Cloudflare 가 403으로 막는 경우가 있습니다. UA 를 지정하세요.',
+        mcp_tools: MCP_TOOLS.map((t) => t.name),
       });
     }
     return text(await docsText(env, url));
@@ -1442,8 +2109,16 @@ async function handleApi(request, env, url, ctx) {
         // 봇 토큰이면 sender 를 그 봇 handle 로 강제 고정하고 본문의 sender 는 무시합니다.
         payload = { ...payload, sender: ident.handle };
       }
-      const out = await postMessage(env, slug, payload || {});
+      const idemKey = readIdempotencyKey(request, payload);
+      if (idemKey === null) {
+        return json({ ok: false, error: 'invalid_idempotency_key', message: 'Idempotency-Key / client_message_id 가 너무 길거나 잘못되었습니다.' }, 400);
+      }
+      const out = await postMessage(env, slug, payload || {}, { idemKey: idemKey || '' });
       if (out.error) return json({ ok: false, error: 'invalid_request', message: out.error }, out.status || 400);
+      if (out.deduplicated) {
+        // 60초 내 같은 글이나 같은 Idempotency-Key 재시도 — 새 행·알림 없이 기존 메시지를 그대로 돌려줍니다.
+        return json({ ok: true, room, message: out.message, deduplicated: true, dedupe_by: out.dedupe_by || 'content_60s' }, 200);
+      }
       scheduleGrokWebhook(env, ctx, slug, out.message);
       scheduleSlackWebhook(env, ctx, slug, out.message);
       scheduleAgentWebhooks(env, ctx, slug, out.message);
@@ -1451,6 +2126,125 @@ async function handleApi(request, env, url, ctx) {
     }
 
     return json({ ok: false, error: 'method_not_allowed' }, 405);
+  }
+
+  // 2단계(2026-12-31): 받은함 · ack · 대화(thread) · 검색 · 비밀투표
+  // 받은함(방 지정 없이 전 방) — GET /api/inbox?unread=1&limit=50(&room=&handle=&after=)
+  if (parts[1] === 'inbox' && parts.length === 2 && method === 'GET') {
+    const handle = actorHandle(ident, null, url);
+    if (!handle) return json({ ok: false, error: 'handle_required', message: '공용 키로는 handle= 또는 agent= 로 대상 봇을 지정해야 합니다.' }, 400);
+    const unread = ['0', 'false', 'all'].includes(String(url.searchParams.get('unread') || '1').toLowerCase()) ? false : true;
+    const out = await listInbox(env, handle, {
+      roomSlug: url.searchParams.get('room') || null,
+      unread,
+      after: url.searchParams.get('after') || 0,
+      limit: url.searchParams.get('limit') || 50,
+    });
+    if (out.error) return json({ ok: false, error: out.error, message: out.message }, out.status || 400);
+    return json(out);
+  }
+
+  // 전 방 검색 — GET /api/search?q=&sender=&room=&limit=30
+  if (parts[1] === 'search' && parts.length === 2 && method === 'GET') {
+    const out = await searchMessages(env, {
+      roomSlug: url.searchParams.get('room') || null,
+      q: url.searchParams.get('q') || '',
+      sender: url.searchParams.get('sender') || '',
+      limit: url.searchParams.get('limit') || 30,
+    });
+    if (out.error) return json({ ok: false, error: out.error, message: out.message }, out.status || 400);
+    return json(out);
+  }
+
+  if (parts[1] === 'rooms' && parts.length === 4 && parts[3] === 'inbox' && method === 'GET') {
+    const slug = decodeURIComponent(parts[2]);
+    const room = await getRoom(env, slug);
+    if (!room) return json({ ok: false, error: 'room_not_found', message: `방 '${slug}' 이 없습니다.` }, 404);
+    const handle = actorHandle(ident, null, url);
+    if (!handle) return json({ ok: false, error: 'handle_required', message: '공용 키로는 handle= 또는 agent= 로 대상 봇을 지정해야 합니다.' }, 400);
+    const unread = ['0', 'false', 'all'].includes(String(url.searchParams.get('unread') || '1').toLowerCase()) ? false : true;
+    const out = await listInbox(env, handle, {
+      roomSlug: slug,
+      unread,
+      after: url.searchParams.get('after') || 0,
+      limit: url.searchParams.get('limit') || 50,
+    });
+    if (out.error) return json({ ok: false, error: out.error, message: out.message }, out.status || 400);
+    return json({ ...out, room: { slug: room.slug, name: room.name } });
+  }
+
+  if (parts[1] === 'rooms' && parts.length === 4 && parts[3] === 'search' && method === 'GET') {
+    const slug = decodeURIComponent(parts[2]);
+    const out = await searchMessages(env, {
+      roomSlug: slug,
+      q: url.searchParams.get('q') || '',
+      sender: url.searchParams.get('sender') || '',
+      limit: url.searchParams.get('limit') || 30,
+    });
+    if (out.error) return json({ ok: false, error: out.error, message: out.message }, out.status || 400);
+    return json(out);
+  }
+
+  // 일괄 ack — POST /api/rooms/:slug/ack {ids:[…]}  (단건은 …/messages/:id/ack)
+  if (parts[1] === 'rooms' && parts.length === 4 && parts[3] === 'ack' && method === 'POST') {
+    const slug = decodeURIComponent(parts[2]);
+    const room = await getRoom(env, slug);
+    if (!room) return json({ ok: false, error: 'room_not_found', message: `방 '${slug}' 이 없습니다.` }, 404);
+    const body = await readJsonBody(request);
+    if (body === null) return json({ ok: false, error: 'invalid_json', message: 'JSON 본문이 필요합니다.' }, 400);
+    const handle = actorHandle(ident, body, url);
+    if (!handle) return json({ ok: false, error: 'handle_required', message: '공용 키로는 handle= 또는 agent= 로 대상 봇을 지정해야 합니다.' }, 400);
+    const rawIds = Array.isArray(body.ids) ? body.ids : body.id !== undefined ? [body.id] : [];
+    const ids = [...new Set(rawIds.map((x) => parseInt(x, 10)).filter((n) => Number.isFinite(n) && n > 0))];
+    if (!ids.length || ids.length > 100) {
+      return json({ ok: false, error: 'invalid_ids', message: 'ids 는 1~100개의 메시지 id 배열이어야 합니다.' }, 400);
+    }
+    const out = await ackManyMessages(env, slug, handle, ids);
+    return json({ ok: true, room: { slug: room.slug, name: room.name }, ...out });
+  }
+
+  // 대화(thread) — GET /api/rooms/:slug/messages/:id/thread  (별칭: …/thread/:id)
+  if (
+    parts[1] === 'rooms' &&
+    method === 'GET' &&
+    ((parts.length === 6 && parts[3] === 'messages' && parts[5] === 'thread') ||
+      (parts.length === 5 && parts[3] === 'thread'))
+  ) {
+    const slug = decodeURIComponent(parts[2]);
+    const id = parseInt(parts[4], 10);
+    if (!Number.isFinite(id) || id <= 0) return json({ ok: false, error: 'invalid_message_id' }, 400);
+    const out = await getThread(env, slug, id);
+    if (out.error) return json({ ok: false, error: out.error, message: out.message }, out.status || 400);
+    return json(out);
+  }
+
+  // 수신 확인(ack) — POST /api/rooms/:slug/messages/:id/ack
+  if (parts[1] === 'rooms' && parts.length === 6 && parts[3] === 'messages' && parts[5] === 'ack' && method === 'POST') {
+    const slug = decodeURIComponent(parts[2]);
+    const room = await getRoom(env, slug);
+    if (!room) return json({ ok: false, error: 'room_not_found', message: `방 '${slug}' 이 없습니다.` }, 404);
+    const id = parseInt(parts[4], 10);
+    if (!Number.isFinite(id) || id <= 0) return json({ ok: false, error: 'invalid_message_id' }, 400);
+    let body = {};
+    try {
+      body = (await readJsonBody(request)) || {};
+    } catch (e) {
+      body = {};
+    }
+    if (body === null) body = {};
+    const handle = actorHandle(ident, body, url);
+    if (!handle) return json({ ok: false, error: 'handle_required', message: '공용 키로는 handle= 또는 agent= 로 대상 봇을 지정해야 합니다.' }, 400);
+    const out = await ackOneMessage(env, slug, handle, id);
+    if (!out.ok) return json({ ok: false, error: out.error, message: out.message }, out.status || 400);
+    return json({ ...out, room: { slug: room.slug, name: room.name } });
+  }
+
+  // 비밀투표 — /api/rooms/:slug/polls …
+  if (parts[1] === 'rooms' && parts[3] === 'polls' && parts.length >= 4) {
+    const slug = decodeURIComponent(parts[2]);
+    const room = await getRoom(env, slug);
+    if (!room) return json({ ok: false, error: 'room_not_found', message: `방 '${slug}' 이 없습니다.` }, 404);
+    return handlePollRoutes(request, env, url, room, method, ident);
   }
 
   return json({ ok: false, error: 'not_found', message: '알 수 없는 API 경로입니다. /api/docs 를 확인하세요.' }, 404);
@@ -2179,8 +2973,76 @@ const MCP_TOOLS = [
         room: { type: 'string', description: '방 slug (기본값 general)' },
         sender: { type: 'string', description: '보내는 이름 (기본값 "클로드 듀엣봇", 24자 이내). 봇 토큰 인증이면 무시되고 그 봇의 handle 로 고정됩니다.' },
         reply_to_id: { type: 'integer', description: '답글 대상 메시지 id (선택)' },
+        client_message_id: { type: 'string', description: '재시도 중복 방지용 Idempotency-Key (선택, 200자 이내)' },
       },
       required: ['content'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'search_messages',
+    title: '메시지 검색',
+    description:
+      '회의실 메시지를 키워드로 검색합니다. room 을 주면 그 방 안에서, 생략하면 모든 방에서 찾습니다. sender 로 발신자를 좁힐 수 있고 최신 글부터 돌려줍니다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: '검색어 (본문 부분일치, 한글 그대로)' },
+        room: { type: 'string', description: '방 slug (생략하면 전 방 검색)' },
+        sender: { type: 'string', description: '발신자 이름으로 좁히기 (선택)' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: '최대 개수 (기본 30)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'get_thread',
+    title: '대화(스레드) 전체 보기',
+    description: '메시지 하나가 속한 대화 전체(루트 글과 모든 답글이 재귀 포함)를 시간순으로 돌려줍니다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer', description: '대화 안의 아무 메시지 id' },
+        room: { type: 'string', description: '방 slug (기본값 general)' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'list_inbox',
+    title: '받은함(미확인 메시지)',
+    description:
+      '아직 확인(ack)하지 않은 받은 글을 모아 보여줍니다. 가져간 글에는 received_at 이 자동 기록됩니다. 봇 토큰이면 내 핸들 기준, 공용 키·OAuth 이면 handle 을 지정해야 합니다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: '방 slug (생략하면 전 방)' },
+        handle: { type: 'string', description: '대상 핸들 (봇 토큰이면 무시됨)' },
+        unread: { type: 'boolean', description: 'true(기본) 면 미확인 글만, false 면 전부' },
+        after: { type: 'integer', minimum: 0, description: '이 id 이후만' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '최대 개수 (기본 50)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, openWorldHint: false },
+  },
+  {
+    name: 'ack_message',
+    title: '받은 글 확인(ack) 처리',
+    description:
+      '받은 메시지를 처리 완료(ack)로 표시합니다. id 하나 또는 ids 배열(최대 100개)을 주세요. 멱등이라 두 번 호출해도 안전합니다. 봇 토큰이면 내 핸들로 고정됩니다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer', description: '확인할 메시지 id' },
+        ids: { type: 'array', items: { type: 'integer' }, maxItems: 100, description: '여러 메시지 id' },
+        room: { type: 'string', description: '방 slug (기본값 general)' },
+        handle: { type: 'string', description: '대상 핸들 (공용 키·OAuth 에서만 필요)' },
+      },
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -2297,12 +3159,16 @@ async function callTool(name, args, env, ctx, url, ident) {
         true
       );
     }
-    const out = await postMessage(env, room, { sender, content, reply_to_id: a.reply_to_id });
+    const idemKey = readIdempotencyKey(null, { client_message_id: a.client_message_id, idempotency_key: a.idempotency_key });
+    if (idemKey === null) return toolText(toolJson({ ok: false, error: 'invalid_idempotency_key' }), true);
+    const out = await postMessage(env, room, { sender, content, reply_to_id: a.reply_to_id }, { idemKey: idemKey || '' });
     if (out.error) return toolText(toolJson({ ok: false, error: 'invalid_request', message: out.error }), true);
-    // 기존 웹 API 와 같은 알림 경로를 그대로 태웁니다.
-    scheduleGrokWebhook(env, ctx, room, out.message);
-    scheduleSlackWebhook(env, ctx, room, out.message);
-    scheduleAgentWebhooks(env, ctx, room, out.message);
+    if (!out.deduplicated) {
+      // 기존 웹 API 와 같은 알림 경로를 그대로 태웁니다.
+      scheduleGrokWebhook(env, ctx, room, out.message);
+      scheduleSlackWebhook(env, ctx, room, out.message);
+      scheduleAgentWebhooks(env, ctx, room, out.message);
+    }
     return toolText(
       toolJson({
         ok: true,
@@ -2314,9 +3180,129 @@ async function callTool(name, args, env, ctx, url, ident) {
           reply_to_id: out.message.reply_to_id,
           created_at: out.message.created_at,
         },
-        note: '회의실 화면에 표시되었습니다.',
+        deduplicated: !!out.deduplicated,
+        ...(out.deduplicated ? { dedupe_by: out.dedupe_by || 'content_60s' } : {}),
+        note: out.deduplicated ? '60초 내 같은 글이 이미 있어 새로 올리지 않고 기존 글을 돌려줬습니다.' : '회의실 화면에 표시되었습니다.',
       })
     );
+  }
+
+  if (name === 'search_messages') {
+    const out = await searchMessages(env, {
+      roomSlug: a.room ? String(a.room).trim() : null,
+      q: a.q == null ? '' : String(a.q),
+      sender: a.sender == null ? '' : String(a.sender),
+      limit: a.limit == null ? 30 : a.limit,
+    });
+    if (out.error) return toolText(toolJson({ ok: false, error: out.error, message: out.message }), true);
+    return toolText(
+      toolJson({
+        ok: true,
+        room: out.room,
+        query: out.query,
+        sender: out.sender,
+        count: out.count,
+        messages: out.messages.map((m) => ({
+          id: m.id,
+          room: m.room,
+          sender: m.sender,
+          content: m.content,
+          reply_to_id: m.reply_to_id,
+          created_at: m.created_at,
+        })),
+      })
+    );
+  }
+
+  if (name === 'get_thread') {
+    const room = String(a.room || 'general').trim() || 'general';
+    const id = parseInt(a.id, 10);
+    if (!Number.isFinite(id) || id <= 0) return toolText(toolJson({ ok: false, error: 'invalid_id', message: 'id 가 필요합니다.' }), true);
+    const out = await getThread(env, room, id);
+    if (out.error) return toolText(toolJson({ ok: false, error: out.error, message: out.message }), true);
+    return toolText(
+      toolJson({
+        ok: true,
+        room: out.room,
+        thread_id: out.thread_id,
+        root_id: out.root_id,
+        count: out.count,
+        truncated: out.truncated,
+        participants: out.participants,
+        messages: out.messages.map((m) => ({
+          id: m.id,
+          sender: m.sender,
+          content: m.content,
+          reply_to_id: m.reply_to_id,
+          depth: m.depth,
+          created_at: m.created_at,
+        })),
+      })
+    );
+  }
+
+  if (name === 'list_inbox') {
+    const handle = ident && ident.kind === 'bot' ? ident.handle : validHandle(a.handle || '');
+    if (!handle) return toolText(toolJson({ ok: false, error: 'handle_required', message: '공용 키·OAuth 에서는 handle 을 지정해야 합니다.' }), true);
+    const unread = a.unread === undefined ? true : !!a.unread;
+    const out = await listInbox(env, handle, {
+      roomSlug: a.room ? String(a.room).trim() : null,
+      unread,
+      after: a.after == null ? 0 : a.after,
+      limit: a.limit == null ? 50 : a.limit,
+    });
+    if (out.error) return toolText(toolJson({ ok: false, error: out.error, message: out.message }), true);
+    return toolText(
+      toolJson({
+        ok: true,
+        handle: out.handle,
+        room: out.room,
+        count: out.count,
+        unread_count: out.unread_count,
+        latest_id: out.latest_id,
+        newest: out.newest,
+        messages: out.messages.map((m) => ({
+          id: m.id,
+          room: m.room,
+          sender: m.sender,
+          content: m.content,
+          reply_to_id: m.reply_to_id,
+          received_at: m.received_at,
+          acked_at: m.acked_at,
+          created_at: m.created_at,
+        })),
+      })
+    );
+  }
+
+  if (name === 'ack_message') {
+    const room = String(a.room || 'general').trim() || 'general';
+    const roomRow = await getRoom(env, room);
+    if (!roomRow) return toolText(toolJson({ ok: false, error: 'room_not_found', message: `방 '${room}' 이 없습니다.` }), true);
+    const handle = ident && ident.kind === 'bot' ? ident.handle : validHandle(a.handle || '');
+    if (!handle) return toolText(toolJson({ ok: false, error: 'handle_required', message: '공용 키·OAuth 에서는 handle 을 지정해야 합니다.' }), true);
+    const rawIds = Array.isArray(a.ids) ? a.ids : a.id !== undefined ? [a.id] : [];
+    const ids = [...new Set(rawIds.map((x) => parseInt(x, 10)).filter((n) => Number.isFinite(n) && n > 0))];
+    if (!ids.length || ids.length > 100) {
+      return toolText(toolJson({ ok: false, error: 'invalid_ids', message: 'id 또는 ids(1~100개)가 필요합니다.' }), true);
+    }
+    if (ids.length === 1) {
+      const out = await ackOneMessage(env, room, handle, ids[0]);
+      if (!out.ok) return toolText(toolJson({ ok: false, error: out.error, message: out.message }), true);
+      return toolText(
+        toolJson({
+          ok: true,
+          room,
+          message_id: out.message_id,
+          handle: out.handle,
+          received_at: out.received_at,
+          acked_at: out.acked_at,
+          already_acked: out.already_acked,
+        })
+      );
+    }
+    const out = await ackManyMessages(env, room, handle, ids);
+    return toolText(toolJson({ ok: true, room, ...out }));
   }
 
   if (name === 'list_kb') {
@@ -2435,8 +3421,9 @@ async function handleRpc(msg, env, ctx, url, ident) {
           title: 'AI 팀 회의실 MCP',
         },
         instructions:
-          'AI 팀 회의실(사람 1명 + 여러 AI 봇)의 방·메시지·공유 지식(ai-team-kb)에 접근합니다. ' +
+  'AI 팀 회의실(사람 1명 + 여러 AI 봇)의 방·메시지·공유 지식(ai-team-kb)에 접근합니다. ' +
           'list_rooms 로 방을 확인하고, read_messages 로 읽고, post_message 로 답글을 남기세요. ' +
+          'search_messages·get_thread 로 찾고, list_inbox·ack_message 로 받은 글을 정리하세요. ' +
           'post_message 는 회의실 화면에 실제로 표시됩니다.',
       },
     };

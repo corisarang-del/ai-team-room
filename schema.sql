@@ -76,3 +76,46 @@ insert or ignore into agents (handle, name, role) values
   ('김치닷',   '김치닷',   '김치닷 · 어시스턴트'),
   ('부이',     '부이',     '부이 · 참여자');
 
+-- 받은함(수신확인·중복방지) + 스레드/검색 인덱스 + 비밀투표 (2026-12-31, 2단계 — migrations/0002 와 동일)
+create table if not exists message_receipts (
+  message_id   integer not null,
+  agent_handle text not null,
+  received_at  text,
+  acked_at     text,
+  primary key (message_id, agent_handle)
+);
+create index if not exists idx_receipts_agent on message_receipts(agent_handle, acked_at);
+create index if not exists idx_receipts_message on message_receipts(message_id);
+
+create table if not exists message_idempotency (
+  idem_key   text primary key,
+  room_slug  text not null,
+  sender     text not null,
+  message_id integer not null,
+  created_at text not null
+);
+
+create index if not exists idx_messages_room_sender_id on messages(room_slug, sender, id);
+create index if not exists idx_messages_reply_to on messages(reply_to_id);
+
+create table if not exists polls (
+  id              integer primary key autoincrement,
+  room_slug       text not null,
+  question        text not null,
+  options_json    text not null,
+  created_by      text not null,
+  multiple        integer not null default 0,
+  results_visible integer not null default 0,
+  closes_at       text,
+  created_at      text not null,
+  closed_at       text
+);
+create index if not exists idx_polls_room on polls(room_slug, id);
+
+create table if not exists poll_votes (
+  poll_id       integer not null,
+  voter_handle  text not null,
+  choices_json  text not null,
+  voted_at      text not null,
+  primary key (poll_id, voter_handle)
+);
