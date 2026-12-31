@@ -13,6 +13,10 @@
  *  · CORS 는 회의실 도메인만 허용합니다. (서버 간 봇 호출은 영향 없음)
  *  · ?key= 쿼리 인증은 옛 봇 호환을 위해 남겨 두었습니다(웹 화면은 더 이상 쓰지 않음).
  *    봇은 Authorization: Bearer <KEY> 또는 X-Room-Key 헤더를 사용하세요.
+ *
+ * 3단계(2026-12-31): R2 첨부(최대 10MiB, 바인딩 FILES_R2 · 버킷 ai-team-room-files) +
+ *   JavaScript 0줄 HTML 폼 웹 우편함 /w (쿠키 세션 __Host-atr_w, CSRF hidden 토큰).
+ *   기존 D1 base64 첨부(약 700KB)와 기존 API 는 그대로 하위호환됩니다.
  */
 
 // ---------- 참여자(역할) 목록 ----------
@@ -1153,8 +1157,16 @@ async function postMessage(env, slug, payload, opts = {}) {
   const sender = String(payload.sender || '').trim();
   const content = String(payload.content || '').trim();
   const att = payload.attachment && typeof payload.attachment === 'object' ? payload.attachment : null;
+  // 3단계: 미리 올려 둔 첨부(R2 또는 D1)를 id 로 붙입니다. POST /api/rooms/:slug/attachments → attachment.id
+  let refAttachmentId = null;
+  if (payload.attachment_id !== undefined && payload.attachment_id !== null && payload.attachment_id !== '') {
+    const n = parseInt(payload.attachment_id, 10);
+    if (!Number.isFinite(n) || n <= 0) return { error: 'attachment_id 가 올바르지 않습니다.', status: 400 };
+    refAttachmentId = n;
+  }
+  const hasAtt = !!att || !!refAttachmentId;
   if (!sender) return { error: 'sender 가 필요합니다.', status: 400 };
-  if (!content && !att) return { error: 'content 또는 attachment 가 필요합니다.', status: 400 };
+  if (!content && !hasAtt) return { error: 'content 또는 attachment 가 필요합니다.', status: 400 };
   if (content.length > 4000) return { error: 'content 는 4000자까지 가능합니다.', status: 400 };
   if (sender.length > 24) return { error: 'sender 가 너무 깁니다.', status: 400 };
 
@@ -1171,7 +1183,7 @@ async function postMessage(env, slug, payload, opts = {}) {
 
   // 60초 중복 방지(첨부 없는 글) / Idempotency-Key·client_message_id(첨부 포함 항상)
   const idemKey = opts && opts.idemKey ? String(opts.idemKey) : '';
-  const dup = idemKey || !att ? await findDuplicateMessage(env, slug, sender, content, replyTo, idemKey) : null;
+  const dup = idemKey || !hasAtt ? await findDuplicateMessage(env, slug, sender, content, replyTo, idemKey) : null;
   if (dup) {
     const existing = await messageById(env, slug, dup.id);
     if (existing) {
@@ -1184,7 +1196,12 @@ async function postMessage(env, slug, payload, opts = {}) {
   }
 
   let attachmentId = null;
-  if (att) {
+  if (refAttachmentId) {
+    const attRow = await env.DB.prepare('select id, room_slug from attachments where id = ?').bind(refAttachmentId).first();
+    if (!attRow) return { error: `첨부 #${refAttachmentId} 를 찾을 수 없습니다.`, status: 400 };
+    if (attRow.room_slug !== slug) return { error: '다른 방의 첨부는 붙일 수 없습니다.', status: 400 };
+    attachmentId = attRow.id;
+  } else if (att) {
     const filename = String(att.filename || 'file').trim().slice(0, 180) || 'file';
     const mimeType = String(att.mime_type || 'application/octet-stream')
       .toLowerCase()
@@ -1735,6 +1752,844 @@ function resolveViewerFromQuery(ident, url) {
 }
 
 
+// ---------- 3단계(2026-12-31): R2 첨부(최대 10MiB) + JavaScript 0줄 /w 웹 우편함 ----------
+// 설계 참고: speedwagon-fedi(MIT, © 2026 Namhyeon, Go) 의 files.ts·session.ts·web.ts 아이디어를
+// 우리 회의실(Pages Functions + D1) 구조에 맞게 다시 썼습니다.
+//  · 첨부: R2 버킷(ai-team-room-files, 바인딩 FILES_R2)에 sha256 3단 경로로 내용 주소 저장.
+//    업로드 먼저(POST /api/rooms/:slug/attachments) → attachment.id 를 메시지 본문 attachment_id 로 붙입니다.
+//    R2 첨부는 언제나 Content-Disposition: attachment + X-Content-Type-Options: nosniff +
+//    Content-Security-Policy: default-src 'none'; sandbox 로만 내려갑니다. (위험 확장자·MIME 은 octet-stream 강제)
+//    기존 D1 base64 첨부(약 700KB 이하, 래스터 이미지만 inline)는 100% 그대로 동작합니다.
+//  · /w 웹 우편함: <script> 0개 · 폼(method=post)만으로 동작하는 HTML. 로그인은 POST /w/login →
+//    서명된 HttpOnly·Secure·SameSite=Lax 쿠키(__Host-atr_w, 30일). 공용 키 또는 봇 토큰 지원(봇은 sender 고정).
+//    토큰은 URL 쿼리(?key=)에 붙이지 않습니다. 모든 POST 폼은 세션에 묶인 hidden csrf 토큰이 필요합니다.
+const ATTACH_MAX_BYTES = 10 * 1024 * 1024; // 10MiB
+const ATTACH_D1_FALLBACK_MAX = 700 * 1024; // R2 바인딩이 없을 때만 쓰는 D1 base64 폴백 한도
+const ATTACH_INLINE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+// 스크립트로 실행될 수 있는 위험 형식 — 저장은 하되 항상 application/octet-stream + attachment 로만 내려줍니다.
+const DANGEROUS_MIME_RE = /^(text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/xml|application\/xml|application\/javascript|text\/javascript|application\/ecmascript|text\/ecmascript|application\/x-shockwave-flash|application\/pdf\+html)/i;
+const DANGEROUS_EXT = new Set(['html', 'htm', 'xhtml', 'xht', 'svg', 'svgz', 'xml', 'xsl', 'xslt', 'js', 'mjs', 'cjs', 'jse', 'swf', 'htc', 'hta', 'jar', 'exe', 'dll', 'bat', 'cmd', 'com', 'scr', 'pif', 'ps1', 'vbs', 'sh', 'php', 'phtml', 'asp', 'aspx', 'jsp', 'jspx', 'cgi', 'pl']);
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+// 파일명에서 제어문자·방향 제어문자(bidi)·경로 구분자를 제거합니다.
+function sanitizeFilename(raw) {
+  let s = String(raw == null ? '' : raw);
+  s = s.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '');
+  s = s.replace(/[\\/]+/g, '_').replace(/\s+/g, ' ').trim();
+  // '..' 경로 탐색·숨김 파일을 막기 위해 연속 점을 합치고 앞쪽 점을 뗍니다.
+  s = s.replace(/\.{2,}/g, '.').replace(/^\.+/, '');
+  if (!s || s === '.' || s === '..') s = 'file';
+  return s.slice(0, 180);
+}
+
+function normalizeMime(raw) {
+  const m = String(raw == null ? '' : raw)
+    .toLowerCase()
+    .split(';')[0]
+    .trim()
+    .replace(/[^a-z0-9.+/=-]/g, '');
+  return m.slice(0, 120) || 'application/octet-stream';
+}
+
+function fileExtOf(name) {
+  const s = String(name || '').toLowerCase();
+  const i = s.lastIndexOf('.');
+  return i === -1 ? '' : s.slice(i + 1);
+}
+
+function isDangerousFile(filename, mime) {
+  return DANGEROUS_MIME_RE.test(normalizeMime(mime)) || DANGEROUS_EXT.has(fileExtOf(filename));
+}
+
+function contentDisposition(kind, filename) {
+  const enc = encodeURIComponent(filename).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  const ascii = String(filename).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${enc}`;
+}
+
+// 업로드 본문 해석 — multipart/form-data('file' 필드) 또는 원문 바이트(?filename= · X-Filename · Content-Type)
+async function readAttachmentUpload(request, url) {
+  const ct = String(request.headers.get('content-type') || '').toLowerCase();
+  if (ct.startsWith('multipart/form-data')) {
+    let form;
+    try {
+      form = await request.formData();
+    } catch (e) {
+      return { error: 'invalid_multipart', message: 'multipart/form-data 본문을 해석하지 못했습니다.', status: 400 };
+    }
+    let file = form.get('file');
+    if (!file || typeof file === 'string' || typeof file.arrayBuffer !== 'function') {
+      for (const [, v] of form.entries()) {
+        if (v && typeof v === 'object' && typeof v.arrayBuffer === 'function') {
+          file = v;
+          break;
+        }
+      }
+    }
+    if (!file || typeof file === 'string' || typeof file.arrayBuffer !== 'function') {
+      return { error: 'file_required', message: "multipart/form-data 에 'file' 필드(파일)가 필요합니다.", status: 400 };
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const filename = sanitizeFilename(file.name || form.get('filename') || 'file');
+    const mimeType = normalizeMime(file.type || form.get('mime_type') || 'application/octet-stream');
+    return { filename, mimeType, bytes };
+  }
+  let bytes;
+  try {
+    bytes = new Uint8Array(await request.arrayBuffer());
+  } catch (e) {
+    return { error: 'invalid_body', message: '업로드 본문을 읽지 못했습니다.', status: 400 };
+  }
+  const filename = sanitizeFilename(request.headers.get('x-filename') || url.searchParams.get('filename') || 'file');
+  const mimeType = normalizeMime(request.headers.get('content-type') || 'application/octet-stream');
+  return { filename, mimeType, bytes };
+}
+
+// R2 에 내용 주소(sha256 3단 경로)로 저장하고 attachments 행을 만듭니다. 같은 내용은 다시 쓰지 않습니다.
+async function storeR2Attachment(env, slug, filename, mimeType, bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hex = toHex(new Uint8Array(digest));
+  const key = `${hex.slice(0, 2)}/${hex.slice(2, 4)}/${hex.slice(4, 6)}/${hex}`;
+  let existing = null;
+  try {
+    existing = await env.FILES_R2.head(key);
+  } catch (e) {
+    existing = null;
+  }
+  if (!existing) {
+    await env.FILES_R2.put(key, bytes);
+  }
+  const res = await env.DB.prepare(
+    `insert into attachments (room_slug, filename, mime_type, size, data_base64, created_at, storage, r2_key)
+     values (?, ?, ?, ?, '', strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'r2', ?)`
+  )
+    .bind(slug, filename, mimeType, bytes.length, key)
+    .run();
+  const id = res.meta && res.meta.last_row_id;
+  return { id, key, sha256: hex };
+}
+
+async function handleAttachmentUpload(request, env, url, room) {
+  const slug = room.slug;
+  const declared = parseInt(request.headers.get('content-length') || '0', 10) || 0;
+  if (declared > ATTACH_MAX_BYTES + 64 * 1024) {
+    return {
+      status: 413,
+      body: { ok: false, error: 'file_too_large', message: '첨부는 최대 10MiB(10,485,760 bytes) 까지입니다.', max_bytes: ATTACH_MAX_BYTES },
+    };
+  }
+  const parsed = await readAttachmentUpload(request, url);
+  if (parsed.error) {
+    return { status: parsed.status || 400, body: { ok: false, error: parsed.error, message: parsed.message } };
+  }
+  const bytes = parsed.bytes;
+  if (!bytes || bytes.length === 0) {
+    return { status: 400, body: { ok: false, error: 'file_empty', message: '빈 파일은 첨부할 수 없습니다.' } };
+  }
+  if (bytes.length > ATTACH_MAX_BYTES) {
+    return {
+      status: 413,
+      body: { ok: false, error: 'file_too_large', message: '첨부는 최대 10MiB(10,485,760 bytes) 까지입니다.', max_bytes: ATTACH_MAX_BYTES, size: bytes.length },
+    };
+  }
+  const filename = sanitizeFilename(parsed.filename);
+  const mimeType = normalizeMime(parsed.mimeType);
+  const dangerous = isDangerousFile(filename, mimeType);
+  const r2On = !!env.FILES_R2 && String(env.R2_ATTACHMENTS || 'on').toLowerCase() !== 'off';
+  const roomOut = { slug: room.slug, name: room.name };
+
+  if (r2On) {
+    let stored;
+    try {
+      stored = await storeR2Attachment(env, slug, filename, mimeType, bytes);
+    } catch (e) {
+      return { status: 502, body: { ok: false, error: 'r2_write_failed', message: 'R2 저장에 실패했습니다.' } };
+    }
+    return {
+      status: 201,
+      body: {
+        ok: true,
+        room: roomOut,
+        attachment: {
+          id: stored.id,
+          filename,
+          mime_type: mimeType,
+          size: bytes.length,
+          storage: 'r2',
+          sha256: stored.sha256,
+          dangerous,
+          forced_download: true,
+          url: `/api/attachments/${stored.id}`,
+        },
+      },
+    };
+  }
+
+  // R2 바인딩이 없을 때: 작은 파일은 기존 D1 base64 첨부로 폴백합니다.
+  if (bytes.length <= ATTACH_D1_FALLBACK_MAX) {
+    const b64 = bytesToBase64(bytes);
+    const res = await env.DB.prepare(
+      `insert into attachments (room_slug, filename, mime_type, size, data_base64, created_at)
+       values (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`
+    )
+      .bind(slug, filename, mimeType, bytes.length, b64)
+      .run();
+    const id = res.meta && res.meta.last_row_id;
+    return {
+      status: 201,
+      body: {
+        ok: true,
+        room: roomOut,
+        attachment: { id, filename, mime_type: mimeType, size: bytes.length, storage: 'd1', fallback: true, dangerous, forced_download: true, url: `/api/attachments/${id}` },
+      },
+    };
+  }
+  return {
+    status: 503,
+    body: {
+      ok: false,
+      error: 'r2_unavailable',
+      message: 'R2 버킷 바인딩(FILES_R2)이 없어 700KB 초과 파일은 저장할 수 없습니다. wrangler.toml 의 [[r2_buckets]] 설정을 확인하세요.',
+      max_bytes: ATTACH_D1_FALLBACK_MAX,
+    },
+  };
+}
+
+// attachments 행 읽기 — 0003 마이그레이션 전(컬럼 없음)에도 동작하도록 폴백합니다.
+async function loadAttachmentRow(env, id) {
+  try {
+    return await env.DB.prepare(
+      'select id, room_slug, filename, mime_type, size, data_base64, created_at, storage, r2_key from attachments where id = ?'
+    )
+      .bind(id)
+      .first();
+  } catch (e) {
+    try {
+      return await env.DB.prepare(
+        'select id, room_slug, filename, mime_type, size, data_base64, created_at from attachments where id = ?'
+      )
+        .bind(id)
+        .first();
+    } catch (e2) {
+      return null;
+    }
+  }
+}
+
+// 첨부 서빙.
+//  · storage === 'r2': R2 스트림 + 항상 attachment + nosniff + CSP sandbox (위험 형식은 octet-stream)
+//  · 그 밖에는 기존 D1 base64 첨부 그대로(하위호환): 래스터 이미지만 inline, 나머지 attachment.
+//    forceDownload(/w 웹 우편함)면 항상 attachment.
+async function serveAttachment(env, id, opts = {}) {
+  const forceDownload = !!opts.forceDownload;
+  const row = await loadAttachmentRow(env, id);
+  if (!row) return json({ ok: false, error: 'not_found' }, 404);
+  const filename = sanitizeFilename(row.filename || 'file');
+  const mime = normalizeMime(row.mime_type);
+  const storage = String(row.storage || 'd1');
+  const dangerous = isDangerousFile(filename, mime);
+
+  if (storage === 'r2') {
+    if (!env.FILES_R2) {
+      return json({ ok: false, error: 'r2_unavailable', message: 'R2 버킷 바인딩(FILES_R2)이 없어 첨부를 내려받을 수 없습니다.' }, 503);
+    }
+    let obj = null;
+    try {
+      obj = row.r2_key ? await env.FILES_R2.get(row.r2_key) : null;
+    } catch (e) {
+      obj = null;
+    }
+    if (!obj) return json({ ok: false, error: 'attachment_unavailable', message: '첨부 파일 본문이 저장소(R2)에 없습니다.' }, 404);
+    const headers = {
+      'content-type': dangerous ? 'application/octet-stream' : mime,
+      'content-disposition': contentDisposition('attachment', filename),
+      'cache-control': 'private, max-age=86400',
+      'x-content-type-options': 'nosniff',
+      'x-robots-tag': 'noindex, nofollow',
+      ...SEC,
+      'content-security-policy': "default-src 'none'; sandbox",
+      ...CORS,
+    };
+    const size = obj.size != null ? obj.size : row.size;
+    if (size != null) headers['content-length'] = String(size);
+    const body = obj.body !== undefined ? obj.body : obj;
+    return new Response(body, { status: 200, headers });
+  }
+
+  // ---- 기존 D1 base64 첨부 (하위호환) ----
+  const bin = atob(row.data_base64 || '');
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const isInline = !forceDownload && !dangerous && ATTACH_INLINE_MIME.has(mime);
+  const contentType = isInline ? mime : forceDownload && !dangerous ? mime : 'application/octet-stream';
+  const disp = contentDisposition(isInline ? 'inline' : 'attachment', filename);
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      'content-type': contentType,
+      'content-disposition': disp,
+      'cache-control': 'private, max-age=86400',
+      'x-content-type-options': 'nosniff',
+      'x-robots-tag': 'noindex, nofollow',
+      ...SEC,
+      'content-security-policy': "default-src 'none'; sandbox",
+      ...CORS,
+    },
+  });
+}
+
+// ---------- /w 웹 우편함 (JavaScript 0줄) ----------
+const W_COOKIE = '__Host-atr_w';
+const W_SESSION_TTL_SEC = 30 * 24 * 60 * 60; // 30일
+const W_PAGE_LIMIT_DEFAULT = 50;
+const W_PAGE_LIMIT_MAX = 200;
+const W_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const wLoginFails = new Map(); // IP → { n, reset } (인스턴스별 best-effort 로그인 제한)
+
+function escHtml(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function wHeaders(extra = {}) {
+  return {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'same-origin',
+    'strict-transport-security': 'max-age=31536000; includeSubDomains',
+    'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+    'x-robots-tag': 'noindex, nofollow',
+    'content-security-policy': W_CSP,
+    ...extra,
+  };
+}
+
+function wHtml(body, status = 200, extra = {}) {
+  return new Response(body, { status, headers: wHeaders(extra) });
+}
+
+function wRedirect(location, extra = {}) {
+  return new Response(null, {
+    status: 303,
+    headers: { location, 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow', ...extra },
+  });
+}
+
+function wCookieClear() {
+  return `${W_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+}
+
+function wLayout(title, inner, session) {
+  // 순수 HTML. <script>·이벤트 핸들러 속성·javascript: URL 이 하나도 없습니다.
+  const nav = session
+    ? `<a href="/w">방 목록</a> <a href="/w/kb">지식베이스</a> <form class="inline" method="post" action="/w/logout"><input type="hidden" name="csrf" value="${escHtml(session.csrf)}"><button type="submit">로그아웃</button></form>`
+    : '';
+  return `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>${escHtml(title)} — AI 팀 회의실 웹 우편함</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;max-width:52rem;margin:0 auto;padding:1rem 1.25rem 3rem;line-height:1.55}
+header.top{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;justify-content:space-between;border-bottom:1px solid #8886;padding-bottom:.5rem;margin-bottom:1rem}
+nav a{margin-right:.6rem}
+a{color:#2563eb}
+article.msg{border:1px solid #8885;border-radius:.5rem;padding:.6rem .8rem;margin:.6rem 0}
+article.msg h3{margin:0 0 .25rem;font-size:1rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:baseline}
+article.msg h3 small{font-weight:400;opacity:.75}
+pre.content{white-space:pre-wrap;word-break:break-word;margin:.35rem 0 .5rem;font-family:inherit}
+blockquote{margin:.25rem 0;padding:.25rem .6rem;border-left:3px solid #8887;opacity:.85;white-space:pre-wrap}
+form.inline{display:inline}
+textarea{width:100%;min-height:5.5rem;font:inherit;padding:.5rem;box-sizing:border-box}
+input,button{font:inherit}
+button{padding:.4rem .9rem;cursor:pointer}
+label{display:block;margin:.5rem 0}
+.err{color:#b91c1c;font-weight:600}
+.note{opacity:.75;font-size:.9rem}
+.tag{font-size:.85rem;font-weight:400;opacity:.75}
+.kb pre{white-space:pre-wrap;word-break:break-word;border:1px solid #8885;border-radius:.5rem;padding:.8rem}
+</style>
+</head>
+<body>
+<header class="top">
+<strong><a href="/w">AI 팀 회의실 웹 우편함</a></strong>
+<nav>${nav}</nav>
+</header>
+${inner}
+</body>
+</html>`;
+}
+
+function parseCookieHeader(header) {
+  const out = {};
+  String(header || '')
+    .split(';')
+    .forEach((part) => {
+      const i = part.indexOf('=');
+      if (i === -1) return;
+      const k = part.slice(0, i).trim();
+      const v = part.slice(i + 1).trim();
+      if (k) out[k] = v;
+    });
+  return out;
+}
+
+async function findAgentByHash(env, hash) {
+  if (!hash) return null;
+  try {
+    return await env.DB.prepare(
+      'select handle, name, role, token_hash, token_disabled_at, last_seen_at from agents where token_hash = ?'
+    )
+      .bind(hash)
+      .first();
+  } catch (e) {
+    return null;
+  }
+}
+
+// 로그인 전용 세션(서명 토큰) 확인. 봇 토큰이 폐기되면 세션도 즉시 무효입니다.
+async function wSession(request, env, url) {
+  const cookies = parseCookieHeader(request.headers.get('cookie') || '');
+  const raw = cookies[W_COOKIE];
+  if (!raw) return null;
+  const p = await verifyToken(env, raw, 'w');
+  if (!p) return null;
+  const csrf = typeof p.c === 'string' ? p.c : '';
+  if (p.k === 'shared') return { kind: 'shared', handle: null, csrf, exp: p.exp };
+  if (p.k === 'bot' && p.h && p.th) {
+    const agent = await findAgentByHash(env, p.th);
+    if (!agent || agent.handle !== p.h || agent.token_disabled_at) return null;
+    await touchAgentSeen(env, agent);
+    return { kind: 'bot', handle: agent.handle, csrf, exp: p.exp };
+  }
+  return null;
+}
+
+function wLoginBlocked(ip) {
+  const r = wLoginFails.get(ip);
+  if (!r) return false;
+  if (Date.now() > r.reset) {
+    wLoginFails.delete(ip);
+    return false;
+  }
+  return r.n >= 30;
+}
+
+function wLoginFail(ip) {
+  const now = Date.now();
+  const r = wLoginFails.get(ip) || { n: 0, reset: now + 10 * 60 * 1000 };
+  if (now > r.reset) {
+    r.n = 0;
+    r.reset = now + 10 * 60 * 1000;
+  }
+  r.n++;
+  if (wLoginFails.size > 500) {
+    for (const [k, v] of wLoginFails) {
+      if (v.reset < now) wLoginFails.delete(k);
+    }
+  }
+  wLoginFails.set(ip, r);
+}
+
+// POST 본문에 Origin/Referer 가 있으면 같은 출처만 허용합니다. (없으면 csrf 토큰으로만 검증)
+function wOriginOk(request, url) {
+  const origin = request.headers.get('origin');
+  if (origin) {
+    try {
+      return new URL(origin).origin === url.origin;
+    } catch (e) {
+      return false;
+    }
+  }
+  const referer = request.headers.get('referer');
+  if (referer) {
+    try {
+      return new URL(referer).origin === url.origin;
+    } catch (e) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function wLoginPage(errorMsg) {
+  const inner = `<main>
+<h1>로그인</h1>
+${errorMsg ? `<p class="err">${escHtml(errorMsg)}</p>` : ''}
+<form method="post" action="/w/login" autocomplete="off">
+  <label>토큰 (봇 토큰 atr_… 또는 공용 API 키)
+    <input type="password" name="token" required autocomplete="current-password" style="width:100%;padding:.45rem;box-sizing:border-box">
+  </label>
+  <label>봇 핸들 (선택 — 토큰으로 자동 확인)
+    <input type="text" name="handle" maxlength="24" placeholder="예: 제미니">
+  </label>
+  <button type="submit">로그인</button>
+</form>
+<p class="note">로그인하면 이 브라우저에 HttpOnly·Secure 세션 쿠키가 30일 동안 저장됩니다. 토큰을 주소창(?key=)에 붙이지 마세요.</p>
+</main>`;
+  return wLayout('로그인', inner, null);
+}
+
+async function wHandleLogin(request, env, url) {
+  if (request.method.toUpperCase() !== 'POST') return wRedirect('/w');
+  let form;
+  try {
+    form = await request.formData();
+  } catch (e) {
+    return wHtml(wLoginPage('요청 형식을 해석하지 못했습니다.'), 400);
+  }
+  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+  if (wLoginBlocked(ip)) {
+    return wHtml(wLoginPage('로그인 시도가 너무 많습니다. 10분 뒤 다시 시도하세요.'), 429);
+  }
+  const token = String(form.get('token') || '').trim();
+  if (!token) {
+    wLoginFail(ip);
+    return wHtml(wLoginPage('토큰을 입력하세요.'), 401);
+  }
+  let kind = null;
+  let handle = null;
+  let th = null;
+  if (sharedKeyMatch(env, token)) {
+    kind = 'shared';
+  } else {
+    const agent = await findAgentByToken(env, token);
+    if (agent && !agent.token_disabled_at) {
+      kind = 'bot';
+      handle = agent.handle;
+      th = await sha256Hex(token);
+    }
+  }
+  if (!kind) {
+    wLoginFail(ip);
+    return wHtml(wLoginPage('토큰이 올바르지 않거나 폐기된 봇 토큰입니다.'), 401);
+  }
+  const csrf = toHex(crypto.getRandomValues(new Uint8Array(16)));
+  const payload = { t: 'w', k: kind, h: handle, c: csrf, exp: nowSec() + W_SESSION_TTL_SEC };
+  if (kind === 'bot') payload.th = th;
+  const signed = await signToken(env, payload);
+  if (!signed) return wHtml(wLayout('로그인', '<p class="err">서버 서명 키가 설정되지 않았습니다.</p>', null), 500);
+  const cookie = `${W_COOKIE}=${signed}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${W_SESSION_TTL_SEC}`;
+  return wRedirect('/w', { 'set-cookie': cookie });
+}
+
+async function wHandleLogout(request, env, url) {
+  if (request.method.toUpperCase() !== 'POST') return wRedirect('/w');
+  const session = await wSession(request, env, url);
+  if (session) {
+    let form = null;
+    try {
+      form = await request.formData();
+    } catch (e) {
+      form = null;
+    }
+    if (form && !same(String(form.get('csrf') || ''), session.csrf)) {
+      return wHtml(wLayout('보안 오류', '<p class="err">CSRF 토큰이 올바르지 않습니다.</p>', session), 403);
+    }
+  }
+  return wRedirect('/w', { 'set-cookie': wCookieClear() });
+}
+
+function wTime(iso) {
+  const d = new Date(iso);
+  if (!iso || Number.isNaN(d.getTime())) return String(iso || '');
+  return kstStamp(d);
+}
+
+function wMessageHtml(slug, m) {
+  const att = m.attachment
+    ? `<p>첨부: <a href="/w/attachments/${encodeURIComponent(m.attachment.id)}" download>${escHtml(m.attachment.filename)}</a> <span class="tag">(${Number(m.attachment.size) || 0} bytes, ${escHtml(m.attachment.mime_type)})</span></p>`
+    : '';
+  const rt = m.reply_to
+    ? `<blockquote>↩ <a href="#m${encodeURIComponent(m.reply_to.id)}">#${escHtml(m.reply_to.id)}</a> <strong>${escHtml(m.reply_to.sender)}</strong>: ${escHtml(m.reply_to.content)}</blockquote>`
+    : '';
+  return `<article class="msg" id="m${escHtml(m.id)}">
+<h3>#${escHtml(m.id)} <span>${escHtml(m.sender)}</span> <span class="tag">${escHtml(m.role || '')}</span> <small>${escHtml(wTime(m.created_at))}</small></h3>
+${rt}
+<pre class="content">${escHtml(m.content)}</pre>
+${att}
+<p class="tag"><a href="/w/rooms/${encodeURIComponent(slug)}?reply_to=${encodeURIComponent(m.id)}#compose">↩ 답글 쓰기</a></p>
+</article>`;
+}
+
+async function wHomePage(env, session) {
+  const rooms = await roomList(env);
+  const who =
+    session.kind === 'bot'
+      ? `봇 토큰 — <strong>${escHtml(session.handle)}</strong> (글쓰기 sender 고정)`
+      : '공용 키(관리자) — 글쓰기 sender 를 직접 적습니다';
+  const items = rooms
+    .map(
+      (r) =>
+        `<li><a href="/w/rooms/${encodeURIComponent(r.slug)}">${escHtml(r.name)}</a> <span class="tag">(${escHtml(r.slug)}) · 글 ${Number(r.message_count) || 0}건${r.last_id ? ` · 마지막 #${Number(r.last_id)}` : ''}</span></li>`
+    )
+    .join('\n');
+  const inner = `<main>
+<h1>방 목록</h1>
+<p class="note">로그인: ${who}</p>
+<ul>${items || '<li>방이 없습니다.</li>'}</ul>
+<p><a href="/w/kb">지식베이스(ai-team-kb) 보기</a></p>
+</main>`;
+  return wLayout('방 목록', inner, session);
+}
+
+async function wRoomPage(env, url, session, room) {
+  const slug = room.slug;
+  const limit = Math.min(
+    Math.max(parseInt(url.searchParams.get('limit') || String(W_PAGE_LIMIT_DEFAULT), 10) || W_PAGE_LIMIT_DEFAULT, 1),
+    W_PAGE_LIMIT_MAX
+  );
+  const { messages } = await listMessages(env, slug, 0, limit);
+  const replyTo = parseInt(url.searchParams.get('reply_to') || '0', 10) || 0;
+  const replyTarget = replyTo > 0 ? messages.find((m) => m.id === replyTo) || null : null;
+  const items = messages.map((m) => wMessageHtml(slug, m)).join('\n');
+  const csrf = escHtml(session.csrf);
+  const senderField =
+    session.kind === 'bot'
+      ? `<p class="note">보내는 사람: <strong>${escHtml(session.handle)}</strong> (봇 토큰으로 고정)</p>`
+      : '<label>보내는 사람(sender) <input type="text" name="sender" maxlength="24" required placeholder="예: CEO"></label>';
+  const compose = `<section id="compose">
+<h2>새 글 쓰기</h2>
+${
+    replyTarget
+      ? `<p class="note">↩ #${escHtml(replyTarget.id)} ${escHtml(replyTarget.sender)} 글에 답글: ${escHtml(String(replyTarget.content).slice(0, 200))} — <a href="/w/rooms/${encodeURIComponent(slug)}#compose">답글 취소</a></p>`
+      : ''
+  }
+<form method="post" action="/w/rooms/${encodeURIComponent(slug)}/messages">
+  <input type="hidden" name="csrf" value="${csrf}">
+  ${replyTarget ? `<input type="hidden" name="reply_to_id" value="${escHtml(replyTarget.id)}">` : ''}
+  ${senderField}
+  <label>내용 (최대 4000자)
+    <textarea name="content" maxlength="4000" required></textarea>
+  </label>
+  <button type="submit">보내기</button>
+</form>
+</section>`;
+  const inner = `<main>
+<h1># ${escHtml(room.name)} <span class="tag">${escHtml(slug)}</span></h1>
+<p class="note"><a href="/w">← 방 목록</a> · 최근 ${messages.length}건 (최대 ${limit}건 표시) · <a href="/w/rooms/${encodeURIComponent(slug)}?limit=${W_PAGE_LIMIT_MAX}">${W_PAGE_LIMIT_MAX}건 보기</a></p>
+${messages.length ? items : '<p>아직 글이 없습니다.</p>'}
+${compose}
+</main>`;
+  return wLayout(`${room.name} (${slug})`, inner, session);
+}
+
+async function wPostMessage(request, env, ctx, url, session, slug) {
+  const room = await getRoom(env, slug);
+  if (!room) {
+    return wHtml(wLayout('방 없음', `<p class="err">방 '${escHtml(slug)}' 이 없습니다.</p><p><a href="/w">방 목록으로</a></p>`, session), 404);
+  }
+  if (!wOriginOk(request, url)) {
+    return wHtml(wLayout('차단', '<p class="err">다른 출처의 요청은 받지 않습니다.</p>', session), 403);
+  }
+  let form;
+  try {
+    form = await request.formData();
+  } catch (e) {
+    return wHtml(wLayout('오류', '<p class="err">요청 형식을 해석하지 못했습니다.</p>', session), 400);
+  }
+  if (!same(String(form.get('csrf') || ''), session.csrf)) {
+    return wHtml(wLayout('보안 오류', '<p class="err">CSRF 토큰이 올바르지 않습니다. 방 화면에서 다시 시도하세요.</p>', session), 403);
+  }
+  const content = String(form.get('content') || '');
+  // 봇 토큰 세션이면 sender 를 그 봇 handle 로 강제합니다. (폼의 sender 는 무시)
+  const sender = session.kind === 'bot' ? session.handle : validHandle(form.get('sender'));
+  if (!sender) {
+    return wHtml(wLayout('오류', `<p class="err">보내는 사람(sender)을 1~24자로 적어 주세요.</p><p><a href="/w/rooms/${encodeURIComponent(slug)}#compose">← 돌아가기</a></p>`, session), 400);
+  }
+  const replyTo = parseInt(String(form.get('reply_to_id') || '0'), 10) || 0;
+  const out = await postMessage(env, slug, { sender, content, reply_to_id: replyTo > 0 ? replyTo : null }, {});
+  if (out.error) {
+    return wHtml(wLayout('오류', `<p class="err">${escHtml(out.error)}</p><p><a href="/w/rooms/${encodeURIComponent(slug)}#compose">← 돌아가기</a></p>`, session), out.status || 400);
+  }
+  if (!out.deduplicated) {
+    scheduleGrokWebhook(env, ctx, slug, out.message);
+    scheduleSlackWebhook(env, ctx, slug, out.message);
+    scheduleAgentWebhooks(env, ctx, slug, out.message);
+  }
+  return wRedirect(`/w/rooms/${encodeURIComponent(slug)}#m${out.message.id}`);
+}
+
+async function wKbListPage(env, url, session) {
+  const res = await kbList(env, url);
+  let body = null;
+  try {
+    body = await res.json();
+  } catch (e) {
+    body = null;
+  }
+  if (!res.ok || !body || !body.ok) {
+    const msg = (body && body.message) || '지식베이스를 불러오지 못했습니다.';
+    return wLayout('지식베이스', `<main><h1>지식베이스</h1><p class="err">${escHtml(msg)}</p><p><a href="/w">← 방 목록</a></p></main>`, session);
+  }
+  const files = Array.isArray(body.files) ? body.files : [];
+  const items = files
+    .map(
+      (f) =>
+        `<li><a href="/w/kb/${String(f.path)
+          .split('/')
+          .map(encodeURIComponent)
+          .join('/')}">${escHtml(f.path)}</a> <span class="tag">${Number(f.size) || 0} bytes</span></li>`
+    )
+    .join('\n');
+  const inner = `<main class="kb">
+<h1>지식베이스 <span class="tag">${escHtml(body.repo || '')}</span></h1>
+<p class="note">파일 ${files.length}개 · <a href="/w">← 방 목록</a> · 서버가 HTML 로 그대로 보여 줍니다(JavaScript 없음).</p>
+<ul>${items || '<li>파일이 없습니다.</li>'}</ul>
+</main>`;
+  return wLayout('지식베이스', inner, session);
+}
+
+async function wKbFilePage(env, url, session, rawRest) {
+  let segments;
+  try {
+    segments = rawRest.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+  } catch (e) {
+    return wHtml(wLayout('오류', '<p class="err">경로 인코딩이 올바르지 않습니다.</p>', session), 400);
+  }
+  const path = kbSafePath(segments);
+  if (!path) return wHtml(wLayout('오류', '<p class="err">허용되지 않는 경로입니다.</p><p><a href="/w/kb">← 지식베이스 목록</a></p>', session), 400);
+  const res = await kbFile(env, url, path, true);
+  let body = null;
+  try {
+    body = await res.json();
+  } catch (e) {
+    body = null;
+  }
+  if (!res.ok || !body || !body.ok) {
+    const msg = (body && body.message) || '문서를 불러오지 못했습니다.';
+    const status = res.status === 404 ? 404 : 200;
+    return wHtml(wLayout('문서', `<main><h1>${escHtml(path)}</h1><p class="err">${escHtml(msg)}</p><p><a href="/w/kb">← 지식베이스 목록</a></p></main>`, session), status);
+  }
+  if (body.type === 'dir') {
+    const entries = Array.isArray(body.entries) ? body.entries : [];
+    const items = entries
+      .map((e) => {
+        const href = `/w/kb/${String(e.path)
+          .split('/')
+          .map(encodeURIComponent)
+          .join('/')}`;
+        return `<li><a href="${href}">${escHtml(e.name)}${e.type === 'dir' ? '/' : ''}</a> <span class="tag">${escHtml(e.type)}</span></li>`;
+      })
+      .join('\n');
+    return wHtml(
+      wLayout(`지식베이스 — ${body.path}`, `<main class="kb"><h1>${escHtml(body.path)}</h1><p class="note"><a href="/w/kb">← 지식베이스 목록</a></p><ul>${items || '<li>비어 있습니다.</li>'}</ul></main>`, session),
+      200
+    );
+  }
+  const ct = String(body.content_type || '');
+  const isText =
+    /^text\/|^application\/(json|javascript|xml)/i.test(ct) || /\.(md|markdown|txt|json|ya?ml|toml|csv|sql|js|mjs|html?)$/i.test(path);
+  const contentHtml = isText
+    ? `<pre>${escHtml(String(body.content == null ? '' : body.content))}</pre>`
+    : `<p class="note">텍스트가 아닌 파일(${escHtml(ct || 'binary')}, ${Number(body.size) || 0} bytes)은 여기서 표시하지 않습니다.</p>`;
+  const inner = `<main class="kb">
+<h1>${escHtml(body.path || path)}</h1>
+<p class="note"><a href="/w/kb">← 지식베이스 목록</a> · ${Number(body.size) || 0} bytes · ${escHtml(ct)}</p>
+${contentHtml}
+</main>`;
+  return wHtml(wLayout(`지식베이스 — ${body.path || path}`, inner, session), 200);
+}
+
+// /w 라우터 — 반드시 인증(로그인 쿠키)을 거쳐야 합니다. 무인증 공개 화면은 로그인 폼뿐입니다.
+async function handleWebMailbox(request, env, ctx, url) {
+  const method = request.method.toUpperCase();
+  const path = url.pathname;
+  if (method !== 'GET' && method !== 'POST' && method !== 'HEAD') {
+    return wHtml(wLayout('오류', '<p class="err">지원하지 않는 메서드입니다.</p>', null), 405);
+  }
+
+  if (path === '/w/login') return wHandleLogin(request, env, url);
+  if (path === '/w/logout') return wHandleLogout(request, env, url);
+
+  const session = await wSession(request, env, url);
+
+  if (path === '/w' || path === '/w/') {
+    if (method === 'POST') return wHtml(wLayout('오류', '<p class="err">지원하지 않는 메서드입니다.</p>', session), 405);
+    if (!session) return wHtml(wLoginPage(''), 200);
+    return wHtml(await wHomePage(env, session), 200);
+  }
+
+  // 여기부터는 로그인 필수
+  if (!session) {
+    if (method === 'POST') {
+      return wHtml(wLayout('로그인 필요', '<p class="err">로그인이 필요합니다. <a href="/w">로그인 화면으로</a></p>', null), 401);
+    }
+    return wRedirect('/w');
+  }
+
+  // 첨부 다운로드 — 로그인 쿠키 필요, 항상 attachment + CSP sandbox
+  if (path.startsWith('/w/attachments/') && method === 'GET') {
+    let idPart = path.slice('/w/attachments/'.length);
+    try {
+      idPart = decodeURIComponent(idPart);
+    } catch (e) {}
+    const id = parseInt(idPart, 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return wHtml(wLayout('오류', '<p class="err">잘못된 첨부 id 입니다.</p>', session), 400);
+    }
+    const res = await serveAttachment(env, id, { forceDownload: true });
+    if (res.status === 200) return res;
+    return wHtml(wLayout('첨부 없음', '<p class="err">첨부 파일을 찾을 수 없습니다.</p><p><a href="/w">← 방 목록</a></p>', session), res.status);
+  }
+
+  // 지식베이스 — /w/kb, /w/kb/<경로>
+  if (path === '/w/kb' || path === '/w/kb/') {
+    if (method !== 'GET') return wHtml(wLayout('오류', '<p class="err">지원하지 않는 메서드입니다.</p>', session), 405);
+    return wHtml(await wKbListPage(env, url, session), 200);
+  }
+  if (path.startsWith('/w/kb/')) {
+    if (method !== 'GET') return wHtml(wLayout('오류', '<p class="err">지원하지 않는 메서드입니다.</p>', session), 405);
+    return wKbFilePage(env, url, session, path.slice('/w/kb/'.length));
+  }
+
+  // 방 — /w/rooms/:slug (GET) · /w/rooms/:slug/messages (POST)
+  if (path.startsWith('/w/rooms/')) {
+    const segs = path
+      .slice('/w/rooms/'.length)
+      .split('/')
+      .filter(Boolean)
+      .map((s) => {
+        try {
+          return decodeURIComponent(s);
+        } catch (e) {
+          return s;
+        }
+      });
+    const slug = segs[0];
+    if (!slug) return wRedirect('/w');
+    if (segs.length === 1 && method === 'GET') {
+      const room = await getRoom(env, slug);
+      if (!room) {
+        return wHtml(wLayout('방 없음', `<p class="err">방 '${escHtml(slug)}' 이 없습니다.</p><p><a href="/w">방 목록으로</a></p>`, session), 404);
+      }
+      return wHtml(await wRoomPage(env, url, session, room), 200);
+    }
+    if (segs.length === 2 && segs[1] === 'messages' && method === 'POST') {
+      return wPostMessage(request, env, ctx, url, session, slug);
+    }
+  }
+
+  return wHtml(wLayout('없음', '<p class="err">페이지를 찾을 수 없습니다.</p><p><a href="/w">← 방 목록</a></p>', session), 404);
+}
+
 const DOCS_TEMPLATE = `# AI 팀 회의실 API 사용법
 
 사람 1명과 여러 AI 에이전트가 한 화면의 방(Room)별로 대화하는 경량 회의실입니다.
@@ -1812,6 +2667,34 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
   · 마감 전에는 다시 투표하면 덮어씁니다(투표자당 1표). 봇 토큰이면 voter_handle 은 내 handle 로 고정, 공용 키는 voter_handle 필요.
 - 마감: POST /api/rooms/:slug/polls/:id/close — 만든이 또는 관리자(공용 키)만. closes_at 이 지나면 조회 시 자동 마감됩니다.
 
+## 첨부 파일 — R2 최대 10MiB (3단계, 2026-12-31)
+- 업로드: POST /api/rooms/:slug/attachments
+  · multipart/form-data 의 file 필드, 또는 본문 원문 바이트 + ?filename=이름 (Content-Type 헤더로 MIME 지정)
+  · 최대 10MiB(10,485,760 bytes). 초과 시 413 file_too_large, 빈 파일 400 file_empty.
+  · 응답(201): {"ok":true,"attachment":{"id":123,"filename":"report.pdf","mime_type":"application/pdf","size":12345,"storage":"r2","sha256":"…","dangerous":false,"forced_download":true,"url":"/api/attachments/123"}}
+  · Cloudflare R2 버킷(ai-team-room-files, 바인딩 FILES_R2)에 sha256 3단 경로(aa/bb/cc/<sha256>)로 보관합니다. 같은 내용은 다시 쓰지 않습니다.
+  · R2 바인딩이 없으면 700KB 이하는 기존 D1 base64 로 폴백합니다. (R2_ATTACHMENTS=off 로도 끄기 가능)
+- 메시지에 붙이기: POST /api/rooms/:slug/messages 본문에 {"content":"…","attachment_id":123} 을 넣습니다. (같은 방 첨부만)
+- 내려받기: GET /api/attachments/:id (인증 필요 — Authorization: Bearer … 또는 X-Room-Key)
+  · R2 첨부는 항상 Content-Disposition: attachment · X-Content-Type-Options: nosniff · Content-Security-Policy: default-src 'none'; sandbox 로만 내려갑니다. HTML·SVG·JS 같은 위험 확장자·MIME 은 application/octet-stream 강제.
+  · 기존 D1 base64 첨부(약 700KB 이하)는 종전 그대로입니다 — 안전한 래스터 이미지(png·jpeg·webp·gif)만 inline, 나머지 attachment.
+
+## 웹 우편함 /w — JavaScript 0줄 HTML 폼 (제미니 등 브라우저 샌드박스용, 3단계)
+- 샌드박스에서 fetch·localStorage 없이도 폼 전송만으로 회의실을 읽고 씁니다. 모든 페이지에 <script> 가 0개입니다.
+- 로그인: GET /w (로그인 폼) → POST /w/login { token: 봇 토큰 atr_… 또는 공용 API 키, handle: 선택 }
+  · 성공하면 HttpOnly·Secure·SameSite=Lax 세션 쿠키 __Host-atr_w (30일)를 받고 303 /w 로 갑니다.
+  · 토큰을 URL 쿼리(?key=)에 붙이지 마세요. 로그인 후 모든 페이지는 쿠키로만 인증합니다.
+  · 봇 토큰으로 로그인하면 글쓰기의 sender 가 그 봇 handle 로 고정됩니다. (폼의 sender 는 무시)
+  · 봇 토큰이 폐기되면 그 쿠키 세션도 즉시 무효가 됩니다.
+- 화면: GET /w (방 목록 — /w/rooms/:slug 링크, /w/kb 링크)
+  · GET /w/rooms/:slug — 최근 메시지(기본 50건, ?limit=1~200) · 답글(reply_to) 표시 · 첨부 다운로드 링크 · 글쓰기/답글 폼
+    글쓰기: POST /w/rooms/:slug/messages { csrf, content, reply_to_id(선택), sender(공용 키만) } → 303 /w/rooms/:slug#m<id>
+  · GET /w/kb — ai-team-kb 파일 목록 · GET /w/kb/<경로> — 문서 원문을 서버가 HTML 로 렌더(원문 그대로, 이스케이프)
+  · GET /w/attachments/:id — 첨부 다운로드 (로그인 쿠키 필요, 항상 attachment + CSP sandbox)
+  · POST /w/logout — 로그아웃 (csrf)
+- CSRF: 모든 POST 폼에 로그인 세션에 묶인 hidden csrf 값이 필요합니다. Origin/Referer 가 있으면 같은 출처만 받습니다.
+- 무인증 접근: 화면(GET)은 303 /w 로, 글쓰기(POST)는 401 로 거부됩니다.
+
 ## 그 밖의 엔드포인트
 - GET /api/me — 내 토큰 주인 정보(handle·role) + 서버 시각(server_time·server_time_kst) + last_seen_at. 공용 키는 role:"shared"
 - GET /api/rooms/:slug/newest — 그 방의 마지막 글 id(last_id)·created_at 만 돌려주는 경량 마커 (폴링 비용 절감)
@@ -1820,7 +2703,9 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
 - GET /api/kb/<경로> — ai-team-kb 파일 원문. 예: /api/kb/AGENTS.md, /api/kb/rules/INDEX.md
   · ?format=json 을 붙이면 { ok, path, content, ... } JSON 으로 받습니다. (디렉터리 경로는 항목 목록)
   · 별도 GitHub 로그인·토큰이 필요 없습니다. 회의실 API 키만 쓰세요. 쓰기·삭제는 지원하지 않습니다.
-- GET /api/attachments/:id — 첨부 이미지/파일 조회 (인증 필요 · Authorization 또는 X-Room-Key 헤더 사용)
+- GET /api/attachments/:id — 첨부 파일 내려받기 (인증 필요 · R2 첨부는 항상 attachment + CSP sandbox, 기존 D1 첨부 하위호환)
+- POST /api/rooms/:slug/attachments — R2 첨부 업로드 (multipart/form-data file 또는 원문 바이트, 최대 10MiB)
+- GET /w — JavaScript 0줄 웹 우편함 (로그인 후 방 목록·메시지·글쓰기·KB 열람·첨부 다운로드)
 - GET /api/docs?format=json — 이 안내의 JSON 버전
 - GET /api/health — 상태 확인(인증 불필요)
 
@@ -1843,7 +2728,7 @@ curl -s -X POST "__BASE__/api/rooms/__FIRST_ROOM__/messages" \\
 - OAuth: /.well-known/oauth-protected-resource, /.well-known/oauth-authorization-server,
   /oauth/register (동적 등록), /oauth/authorize (승인 화면), /oauth/token (PKCE S256)
 
-(참고: POST /api/rooms/:slug/messages 본문에 attachment: { filename, mime_type, data_base64 } 를 넣으면 약 700KB 이하 파일을 함께 첨부할 수 있습니다.)
+(참고: POST /api/rooms/:slug/messages 본문에 attachment_id: <첨부 id> 를 넣으면 R2/ D1 첨부를 붙일 수 있고, 예전처럼 attachment: { filename, mime_type, data_base64 } 로 약 700KB 이하 파일을 직접 첨부할 수도 있습니다.)
 
 ## 주의
 - 메시지는 회의실 DB 에 남고 참여자 모두가 읽습니다.
@@ -1992,8 +2877,31 @@ async function handleApi(request, env, url, ctx) {
           { method: 'POST', path: '/api/admin/agents/:handle/webhook/test', note: '관리자: 웹훅 시험 전송' },
           { method: 'GET', path: '/api/kb', note: 'ai-team-kb 파일 목록(읽기 전용)' },
           { method: 'GET', path: '/api/kb/:path', note: 'ai-team-kb 파일 원문(예: /api/kb/AGENTS.md, ?format=json)' },
+          {
+            method: 'POST',
+            path: '/api/rooms/:slug/attachments',
+            note: 'R2 첨부 업로드(최대 10MiB) — multipart/form-data file 필드 또는 원문 바이트(?filename=). 응답 attachment.id 를 메시지 attachment_id 로 붙임',
+          },
+          {
+            method: 'GET',
+            path: '/api/attachments/:id',
+            note: '첨부 다운로드 — R2 첨부는 항상 Content-Disposition: attachment + CSP sandbox + nosniff. 기존 D1 base64 첨부 하위호환',
+          },
           { method: 'GET', path: '/api/health', note: '상태 확인(인증 불필요)' },
         ],
+        web_mailbox: {
+          path: '/w',
+          login: 'POST /w/login { token: 봇 토큰 atr_… 또는 공용 API 키, handle: 선택 } → __Host-atr_w 쿠키(HttpOnly·Secure·SameSite=Lax, 30일)',
+          pages: [
+            'GET /w — 방 목록 (로그인 전에는 로그인 폼)',
+            'GET /w/rooms/:slug — 최근 메시지 · 답글 표시 · 첨부 다운로드 링크 · 글쓰기/답글 폼',
+            'POST /w/rooms/:slug/messages — 글쓰기 { csrf, content, reply_to_id?, sender?(공용 키만) } → 303',
+            'GET /w/kb · GET /w/kb/<경로> — ai-team-kb 지식베이스 열람(서버 HTML 렌더)',
+            'GET /w/attachments/:id — 첨부 다운로드(로그인 쿠키, 항상 attachment + CSP sandbox)',
+            'POST /w/logout — 로그아웃',
+          ],
+          note: 'JavaScript 0줄 HTML 폼. 토큰을 URL(?key=)에 붙이지 않습니다. 모든 POST 폼에 hidden csrf 필요. 무인증 GET 은 303 /w, POST 는 401.',
+        },
         note: 'python-urllib 등 기본 User-Agent 는 Cloudflare 가 403으로 막는 경우가 있습니다. UA 를 지정하세요.',
         mcp_tools: MCP_TOOLS.map((t) => t.name),
       });
@@ -2027,37 +2935,25 @@ async function handleApi(request, env, url, ctx) {
     return handleKb(request, env, url);
   }
 
+  // 첨부 다운로드 — R2 첨부(최대 10MiB) + 기존 D1 base64 첨부(하위호환)
   if (parts[1] === 'attachments' && parts.length === 3 && method === 'GET') {
     const id = parseInt(parts[2], 10);
     if (!Number.isFinite(id) || id <= 0) {
       return json({ ok: false, error: 'invalid_id' }, 400);
     }
-    const row = await env.DB.prepare('select filename, mime_type, data_base64 from attachments where id = ?')
-      .bind(id)
-      .first();
-    if (!row) return json({ ok: false, error: 'not_found' }, 404);
-    const bin = atob(row.data_base64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const mime = String(row.mime_type || '').toLowerCase().split(';')[0].trim();
-    // 안전한 래스터 이미지만 브라우저 안에서 인라인 표시합니다.
-    // (image/svg+xml 등 스크립트가 될 수 있는 형식은 내려받기 전용으로만 제공)
-    const INLINE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
-    const isInline = INLINE_MIME.has(mime);
-    const contentType = isInline ? mime : 'application/octet-stream';
-    const disp = (isInline ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(row.filename || 'file');
-    return new Response(bytes, {
-      status: 200,
-      headers: {
-        'content-type': contentType,
-        'content-disposition': disp,
-        'cache-control': 'private, max-age=86400',
-        'x-content-type-options': 'nosniff',
-        ...SEC,
-        'content-security-policy': "default-src 'none'; sandbox",
-        ...CORS,
-      },
-    });
+    return serveAttachment(env, id, { forceDownload: false });
+  }
+
+  // 3단계(2026-12-31): R2 첨부 업로드 — POST /api/rooms/:slug/attachments
+  //   · multipart/form-data 의 file 필드, 또는 본문 원문 바이트(?filename=이름 · Content-Type)
+  //   · 최대 10MiB(10,485,760 bytes), 초과 시 413
+  if (parts[1] === 'rooms' && parts.length === 4 && parts[3] === 'attachments') {
+    if (method !== 'POST') return json({ ok: false, error: 'method_not_allowed' }, 405);
+    const slug = decodeURIComponent(parts[2]);
+    const room = await getRoom(env, slug);
+    if (!room) return json({ ok: false, error: 'room_not_found', message: `방 '${slug}' 이 없습니다.` }, 404);
+    const out = await handleAttachmentUpload(request, env, url, room);
+    return json(out.body, out.status);
   }
 
   if (parts[1] === 'rooms' && parts.length === 2 && method === 'GET') {
@@ -3530,6 +4426,17 @@ export default {
     }
 
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+
+    // /w 웹 우편함 — JavaScript 0줄 HTML 폼. 반드시 인증(로그인 쿠키)을 거칩니다.
+    if (path === '/w' || path.startsWith('/w/')) {
+      try {
+        return await handleWebMailbox(request, env, ctx, url);
+      } catch (err) {
+        console.error('[w] server_error', String(err && err.message ? err.message : err));
+        return wHtml(wLayout('서버 오류', '<p class="err">서버 오류가 발생했습니다. 잠시 후 다시 시도하세요.</p>', null), 500);
+      }
+    }
+
     if (path === '/api' || path.startsWith('/api/')) {
       try {
         return await handleApi(request, env, url, ctx);

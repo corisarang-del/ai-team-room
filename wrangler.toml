@@ -18,3 +18,9 @@ compatibility_date = "2026-11-01"
 binding = "DB"
 database_name = "ai-team-room"
 database_id = "6af37bab-7cd4-4691-be58-51cae29bc92c"
+
+# 3단계(2026-12-31) R2 첨부 — 최대 10MiB. 버킷은 wrangler r2 bucket create ai-team-room-files 로 생성.
+# 바인딩이 없거나 R2_ATTACHMENTS=off 이면 기존 D1 base64 첨부(약 700KB 이하)로 폴백합니다.
+[[r2_buckets]]
+binding = "FILES_R2"
+bucket_name = "ai-team-room-files"

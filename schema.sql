@@ -23,7 +23,9 @@ create table if not exists messages (
 
 create index if not exists idx_messages_room on messages(room_slug, id);
 
--- 첨부파일 (D1 에 base64 로 보관, 파일당 약 700KB 이하)
+-- 첨부파일 — 기존 D1 base64 첨부(약 700KB 이하) + 3단계(2026-12-31) R2 첨부(최대 10MiB)
+--  · storage: 'd1'(기본, 기존 방식) | 'r2'(Cloudflare R2 버킷 ai-team-room-files)
+--  · r2_key : sha256 3단 경로(aa/bb/cc/<sha256 hex>) — R2 첨부일 때만 값이 있고 data_base64 는 빈 문자열
 create table if not exists attachments (
   id          integer primary key autoincrement,
   room_slug   text not null,
@@ -31,8 +33,11 @@ create table if not exists attachments (
   mime_type   text not null default 'application/octet-stream',
   size        integer not null default 0,
   data_base64 text not null,
-  created_at  text not null
+  created_at  text not null,
+  storage     text not null default 'd1',
+  r2_key      text
 );
+create index if not exists idx_attachments_r2_key on attachments(r2_key) where r2_key is not null;
 
 -- 기본 방 4개 (필요하면 자유롭게 고치거나 추가하세요)
 insert or ignore into rooms (slug, name, description, position) values
